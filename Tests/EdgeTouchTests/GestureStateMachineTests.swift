@@ -253,4 +253,87 @@ struct GestureStateMachineTests {
         let digest = try UpdateManager.sha256Hex(of: tempFile)
         #expect(digest == "73d36f5f697d5eae5bea991fbc81f89c5eb18ba852e20733fb079b73a1fc1207")
     }
+
+    @Test func deadzoneAndAspectRatioSensitivityCalibration() {
+        let sm = EdgeGestureStateMachine()
+        #expect(sm.process(samples: [TouchSample(id: 1, x: 0.94, y: 0.40)], configuration: defaultConfig).isEmpty)
+        // 2.0% travel stays below the 2.5% deadzone.
+        #expect(sm.process(samples: [TouchSample(id: 1, x: 0.94, y: 0.42)], configuration: defaultConfig).isEmpty)
+        #expect(sm.activeZone == nil)
+        // 3.5% travel locks cleanly into .right.
+        let engaged = sm.process(samples: [TouchSample(id: 1, x: 0.94, y: 0.435)], configuration: defaultConfig)
+        #expect(engaged.first == .began(zone: .right))
+
+        // 75% vertical sweep at 1.0x should cover ~100% range (0.75 * 1.35 = 1.0125).
+        let smVert = EdgeGestureStateMachine()
+        _ = smVert.process(samples: [TouchSample(id: 10, x: 0.94, y: 0.12)], configuration: defaultConfig)
+        let eVert = smVert.process(samples: [TouchSample(id: 10, x: 0.94, y: 0.87)], configuration: defaultConfig)
+        if case .changed(_, let delta) = eVert.last {
+            #expect(delta >= 0.95 && delta <= 1.15)
+        } else {
+            Issue.record("Expected calibrated vertical delta")
+        }
+
+        // Aspect-ratio normalization: horizontal gain is higher than vertical gain.
+        let smHoriz = EdgeGestureStateMachine()
+        _ = smHoriz.process(samples: [TouchSample(id: 11, x: 0.20, y: 0.94)], configuration: defaultConfig)
+        let eHoriz = smHoriz.process(samples: [TouchSample(id: 11, x: 0.78, y: 0.94)], configuration: defaultConfig)
+        if case .changed(_, let delta) = eHoriz.last {
+            #expect(delta >= 0.95 && delta <= 1.10)
+        } else {
+            Issue.record("Expected calibrated horizontal delta")
+        }
+    }
+
+    @Test func endedCancelledStatesAndRapidEdgeSwitchNeverStuck() {
+        // Explicit breakTouch (5), outOfRange (7), notTracking (0) immediately end active gesture.
+        for endState: Int32 in [5, 7, 0] {
+            let sm = EdgeGestureStateMachine()
+            _ = sm.process(samples: [TouchSample(id: 1, x: 0.94, y: 0.40, state: 4)], configuration: defaultConfig)
+            let began = sm.process(samples: [TouchSample(id: 1, x: 0.94, y: 0.48, state: 4)], configuration: defaultConfig)
+            #expect(began.first == .began(zone: .right))
+            #expect(sm.activeZone == .right)
+
+            let ended = sm.process(samples: [TouchSample(id: 1, x: 0.94, y: 0.48, state: endState)], configuration: defaultConfig)
+            #expect(ended == [.ended(zone: .right)])
+            #expect(sm.activeZone == nil)
+        }
+
+        // Rapid switch from an ignored center touch to a new edge touch ID without a 0-finger gap.
+        let sm = EdgeGestureStateMachine()
+        _ = sm.process(samples: [TouchSample(id: 10, x: 0.50, y: 0.50, state: 4)], configuration: defaultConfig)
+        #expect(sm.activeZone == nil)
+        _ = sm.process(samples: [TouchSample(id: 11, x: 0.06, y: 0.30, state: 4)], configuration: defaultConfig)
+        let switched = sm.process(samples: [TouchSample(id: 11, x: 0.06, y: 0.38, state: 4)], configuration: defaultConfig)
+        #expect(switched.first == .began(zone: .left))
+        #expect(sm.activeZone == .left)
+    }
+
+    @Test func keyboardBacklightFilterEMAAndThrottleGating() {
+        var filter = KeyboardBacklightFilter(initialValue: 0.50, alpha: 0.35, minWriteInterval: 0.036, minStepDelta: 0.015)
+        filter.reset(to: 0.50, now: 1.000)
+
+        // Small jitter (< 0.015 delta) never triggers a hardware write even after the throttle window.
+        let jitter = filter.update(rawTarget: 0.508)
+        #expect(jitter > 0.50 && jitter < 0.508)
+        #expect(filter.consumeWriteIfNeeded(now: 1.050) == nil)
+
+        // Larger move within 36ms window is held back (prevents rapid LED flicker).
+        _ = filter.update(rawTarget: 0.80)
+        #expect(filter.consumeWriteIfNeeded(now: 1.010) == nil)
+
+        // Once 36ms elapses and delta >= 0.015, smoothed value is written.
+        let firstWrite = filter.consumeWriteIfNeeded(now: 1.040)
+        #expect(firstWrite != nil)
+        #expect(firstWrite! > 0.55 && firstWrite! < 0.80)
+
+        // Endpoint snap guarantees exact 0.0 and 1.0 on final flush.
+        let zeroSnap = filter.update(rawTarget: 0.004)
+        #expect(zeroSnap == 0.0)
+        #expect(filter.consumeWriteIfNeeded(now: 1.045, force: true) == 0.0)
+
+        let fullSnap = filter.update(rawTarget: 0.996)
+        #expect(fullSnap == 1.0)
+        #expect(filter.consumeWriteIfNeeded(now: 1.046, force: true) == 1.0)
+    }
 }

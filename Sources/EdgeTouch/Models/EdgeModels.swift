@@ -95,7 +95,7 @@ public struct GestureConfiguration: Sendable, Equatable {
         topEdgeEnabled: Bool = true,
         bottomEdgeEnabled: Bool = true,
         edgeThickness: Float = 0.12,
-        sensitivity: Float = 1.2,
+        sensitivity: Float = 1.0,
         invertDirection: Bool = false,
         suppressCursor: Bool = true
     ) {
@@ -241,7 +241,7 @@ public final class AppSettings: ObservableObject {
         let storedThickness = defaults.object(forKey: Keys.edgeThickness) as? Double ?? 0.12
         self.edgeThickness = min(max(storedThickness, 0.08), 0.18)
 
-        let storedSensitivity = defaults.object(forKey: Keys.sensitivity) as? Double ?? 1.2
+        let storedSensitivity = defaults.object(forKey: Keys.sensitivity) as? Double ?? 1.0
         self.sensitivity = min(max(storedSensitivity, 0.5), 2.5)
 
         self.invertDirection = defaults.object(forKey: Keys.invertDirection) as? Bool ?? false

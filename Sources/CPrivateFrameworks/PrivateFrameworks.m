@@ -99,6 +99,13 @@ void ETMTDeviceStop(ETMTDeviceRef _Nonnull device) {
     sMTDeviceStop(device);
 }
 
+void ETMTDeviceRetain(ETMTDeviceRef _Nonnull device) {
+    if (!device) {
+        return;
+    }
+    CFRetain((CFTypeRef)device);
+}
+
 void ETMTDeviceRelease(ETMTDeviceRef _Nonnull device) {
     if (!ETMultitouchLoad() || !sMTDeviceRelease) {
         return;

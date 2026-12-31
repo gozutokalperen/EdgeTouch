@@ -1,6 +1,6 @@
 cask "edgetouch" do
   version "1.0.0"
-  sha256 "f64dee50e11f28c4786a806d1caecea9a3a299d63f1d2566f6c2f8a11347a280"
+  sha256 "5065f5aa408fd4c58011b48b2f75d1a649487e15e5b374332a2fb4e3b130e80d"
 
   url "https://github.com/gozutokalperen/EdgeTouch/releases/download/v#{version}/EdgeTouch-#{version}-universal.dmg"
   name "EdgeTouch"

@@ -58,6 +58,7 @@ void ETMTUnregisterContactFrameCallback(ETMTDeviceRef _Nonnull device,
                                         ETMTContactCallbackFunction _Nonnull callback);
 void ETMTDeviceStart(ETMTDeviceRef _Nonnull device, int32_t mode);
 void ETMTDeviceStop(ETMTDeviceRef _Nonnull device);
+void ETMTDeviceRetain(ETMTDeviceRef _Nonnull device);
 void ETMTDeviceRelease(ETMTDeviceRef _Nonnull device);
 
 // MARK: - DisplayServices.framework

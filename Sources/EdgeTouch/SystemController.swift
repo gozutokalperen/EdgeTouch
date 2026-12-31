@@ -5,6 +5,90 @@ import AudioToolbox
 import CoreGraphics
 import CPrivateFrameworks
 
+// MARK: - Keyboard Backlight EMA Filter & Write Gate
+
+/// Smooths raw multitouch deltas via an Exponential Moving Average (EMA) filter and
+/// throttles CoreBrightness writes to ~28 Hz (36 ms) with a minimum step threshold
+/// to eliminate visible keyboard LED flickering during continuous edge slides.
+public struct KeyboardBacklightFilter: Sendable {
+    public static let defaultEMAAlpha: Float = 0.35
+    public static let defaultMinWriteInterval: TimeInterval = 0.036 // ~27.8 Hz
+    public static let defaultMinStepDelta: Float = 0.015
+    public static let endpointSnapMargin: Float = 0.008
+
+    public private(set) var smoothedValue: Float
+    public private(set) var lastWrittenValue: Float
+    public private(set) var lastWriteTime: TimeInterval
+
+    private let alpha: Float
+    private let minWriteInterval: TimeInterval
+    private let minStepDelta: Float
+
+    public init(
+        initialValue: Float = 0.5,
+        alpha: Float = KeyboardBacklightFilter.defaultEMAAlpha,
+        minWriteInterval: TimeInterval = KeyboardBacklightFilter.defaultMinWriteInterval,
+        minStepDelta: Float = KeyboardBacklightFilter.defaultMinStepDelta
+    ) {
+        let clamped = min(max(initialValue, 0.0), 1.0)
+        self.smoothedValue = clamped
+        self.lastWrittenValue = clamped
+        self.lastWriteTime = 0
+        self.alpha = min(max(alpha, 0.05), 1.0)
+        self.minWriteInterval = max(minWriteInterval, 0.0)
+        self.minStepDelta = max(minStepDelta, 0.0)
+    }
+
+    public mutating func reset(to initialValue: Float, now: TimeInterval = 0) {
+        let clamped = min(max(initialValue, 0.0), 1.0)
+        smoothedValue = clamped
+        lastWrittenValue = clamped
+        lastWriteTime = now
+    }
+
+    /// Updates EMA state with a new clamped raw target and returns the smoothed value.
+    @discardableResult
+    public mutating func update(rawTarget: Float) -> Float {
+        let clamped = min(max(rawTarget, 0.0), 1.0)
+        if clamped <= Self.endpointSnapMargin {
+            smoothedValue = 0.0
+        } else if clamped >= 1.0 - Self.endpointSnapMargin {
+            smoothedValue = 1.0
+        } else {
+            smoothedValue = smoothedValue + alpha * (clamped - smoothedValue)
+            if smoothedValue <= Self.endpointSnapMargin {
+                smoothedValue = 0.0
+            } else if smoothedValue >= 1.0 - Self.endpointSnapMargin {
+                smoothedValue = 1.0
+            }
+        }
+        return smoothedValue
+    }
+
+    /// Returns the value to write to hardware if timing & delta thresholds pass (or `force == true`), else `nil`.
+    public mutating func consumeWriteIfNeeded(now: TimeInterval, force: Bool = false) -> Float? {
+        let delta = abs(smoothedValue - lastWrittenValue)
+        if force {
+            guard delta >= 0.001 else { return nil }
+            lastWrittenValue = smoothedValue
+            lastWriteTime = now
+            return smoothedValue
+        }
+
+        let elapsed = now - lastWriteTime
+        guard elapsed >= minWriteInterval else { return nil }
+        guard delta >= minStepDelta else { return nil }
+        lastWrittenValue = smoothedValue
+        lastWriteTime = now
+        return smoothedValue
+    }
+
+    /// Remaining seconds before the next throttled hardware write window opens.
+    public func remainingThrottleDelay(now: TimeInterval) -> TimeInterval {
+        max(0.0, minWriteInterval - (now - lastWriteTime))
+    }
+}
+
 // MARK: - System Controller
 
 public final class SystemController {
@@ -77,8 +161,10 @@ public final class SystemController {
     private static let nxKeyTypeRewind: Int32 = 20
     private static let mediaJitterThreshold: Float = 0.0025
 
-    // Separate queues: hardware writes never block touch callbacks; media probing never deadlocks seeks.
-    private let hardwareQueue = DispatchQueue(label: "com.alperengozutok.EdgeTouch.hardware", qos: .userInteractive)
+    // Dedicated isolated serial queues per hardware subsystem so slow IPC never blocks other controls or UI.
+    private let volumeQueue = DispatchQueue(label: "com.alperengozutok.EdgeTouch.volume", qos: .userInteractive)
+    private let displayQueue = DispatchQueue(label: "com.alperengozutok.EdgeTouch.display", qos: .userInteractive)
+    private let keyboardBacklightQueue = DispatchQueue(label: "com.alperengozutok.EdgeTouch.keyboardBacklight", qos: .userInteractive)
     private let mediaProbeQueue = DispatchQueue(label: "com.alperengozutok.EdgeTouch.media.probe", qos: .userInteractive, attributes: .concurrent)
     private let mediaSeekQueue = DispatchQueue(label: "com.alperengozutok.EdgeTouch.media.seek", qos: .userInteractive)
     private let stateLock = NSLock()
@@ -96,8 +182,10 @@ public final class SystemController {
 
     private var keyboardBrightnessAccumulator: Float = 0.5
     private var keyboardBrightnessAvailable: Bool = true
-    private var pendingKeyboardWrite: Float?
+    private var keyboardFilter = KeyboardBacklightFilter()
+    private var keyboardWriteWorkItem: DispatchWorkItem?
     private var keyboardWriteInFlight: Bool = false
+    private var pendingKeyboardWrite: Float?
 
     // Media scrub state (accessed strictly under stateLock).
     private var isMediaGestureActive: Bool = false
@@ -177,9 +265,14 @@ public final class SystemController {
 
         case .top:
             let reading = readKeyboardBrightness()
+            let now = ProcessInfo.processInfo.systemUptime
             stateLock.lock()
+            keyboardWriteWorkItem?.cancel()
+            keyboardWriteWorkItem = nil
+            pendingKeyboardWrite = nil
             keyboardBrightnessAccumulator = reading.value
             keyboardBrightnessAvailable = reading.available
+            keyboardFilter.reset(to: reading.value, now: now)
             stateLock.unlock()
             onHUDUpdate(makeKeyboardHUD(value: reading.value, available: reading.available))
 
@@ -244,16 +337,25 @@ public final class SystemController {
             }
 
         case .top:
+            let now = ProcessInfo.processInfo.systemUptime
             stateLock.lock()
             let available = keyboardBrightnessAvailable
-            let next = min(max(keyboardBrightnessAccumulator + delta, 0.0), 1.0)
-            keyboardBrightnessAccumulator = next
+            let nextRaw = min(max(keyboardBrightnessAccumulator + delta, 0.0), 1.0)
+            keyboardBrightnessAccumulator = nextRaw
+            let smoothed = keyboardFilter.update(rawTarget: nextRaw)
+            let immediateWrite = available ? keyboardFilter.consumeWriteIfNeeded(now: now, force: false) : nil
+            let delay = keyboardFilter.remainingThrottleDelay(now: now)
             stateLock.unlock()
 
             // Optimistic UI update FIRST — zero waiting on CoreBrightness IPC.
-            onHUDUpdate(makeKeyboardHUD(value: next, available: available))
+            onHUDUpdate(makeKeyboardHUD(value: smoothed, available: available))
             if available {
-                scheduleKeyboardWrite(next)
+                if let immediateWrite {
+                    cancelScheduledKeyboardWrite()
+                    enqueueKeyboardBacklightWrite(immediateWrite)
+                } else {
+                    scheduleDelayedKeyboardFlush(after: delay)
+                }
             }
 
         case .bottom:
@@ -264,7 +366,18 @@ public final class SystemController {
     }
 
     private func endGesture(zone: EdgeZone) {
-        if zone == .bottom {
+        if zone == .top {
+            let now = ProcessInfo.processInfo.systemUptime
+            stateLock.lock()
+            keyboardWriteWorkItem?.cancel()
+            keyboardWriteWorkItem = nil
+            let available = keyboardBrightnessAvailable
+            let finalWrite = available ? keyboardFilter.consumeWriteIfNeeded(now: now, force: true) : nil
+            stateLock.unlock()
+            if let finalWrite {
+                enqueueKeyboardBacklightWrite(finalWrite)
+            }
+        } else if zone == .bottom {
             stateLock.lock()
             isMediaGestureActive = false
             let backend = mediaBackend
@@ -280,7 +393,7 @@ public final class SystemController {
         onGestureEnd()
     }
 
-    // MARK: - Coalesced Async Hardware Writers (Zero UI/Touch Lag)
+    // MARK: - Coalesced Async Hardware Writers (Zero UI/Touch Lag & Zero LED Flicker)
 
     private func scheduleVolumeWrite(_ value: Float) {
         stateLock.lock()
@@ -292,7 +405,7 @@ public final class SystemController {
         volumeWriteInFlight = true
         stateLock.unlock()
 
-        hardwareQueue.async { [weak self] in
+        volumeQueue.async { [weak self] in
             guard let self else { return }
             while true {
                 self.stateLock.lock()
@@ -318,7 +431,7 @@ public final class SystemController {
         displayWriteInFlight = true
         stateLock.unlock()
 
-        hardwareQueue.async { [weak self] in
+        displayQueue.async { [weak self] in
             guard let self else { return }
             while true {
                 self.stateLock.lock()
@@ -334,7 +447,39 @@ public final class SystemController {
         }
     }
 
-    private func scheduleKeyboardWrite(_ value: Float) {
+    private func cancelScheduledKeyboardWrite() {
+        stateLock.lock()
+        keyboardWriteWorkItem?.cancel()
+        keyboardWriteWorkItem = nil
+        stateLock.unlock()
+    }
+
+    private func scheduleDelayedKeyboardFlush(after delay: TimeInterval) {
+        stateLock.lock()
+        guard keyboardWriteWorkItem == nil else {
+            stateLock.unlock()
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            self.stateLock.lock()
+            self.keyboardWriteWorkItem = nil
+            let valueToWrite = self.keyboardBrightnessAvailable
+                ? self.keyboardFilter.consumeWriteIfNeeded(now: now, force: false)
+                : nil
+            self.stateLock.unlock()
+            if let valueToWrite {
+                self.enqueueKeyboardBacklightWrite(valueToWrite)
+            }
+        }
+        keyboardWriteWorkItem = work
+        stateLock.unlock()
+
+        keyboardBacklightQueue.asyncAfter(deadline: .now() + max(delay, 0.005), execute: work)
+    }
+
+    private func enqueueKeyboardBacklightWrite(_ value: Float) {
         stateLock.lock()
         pendingKeyboardWrite = value
         if keyboardWriteInFlight {
@@ -344,7 +489,7 @@ public final class SystemController {
         keyboardWriteInFlight = true
         stateLock.unlock()
 
-        hardwareQueue.async { [weak self] in
+        keyboardBacklightQueue.async { [weak self] in
             guard let self else { return }
             while true {
                 self.stateLock.lock()

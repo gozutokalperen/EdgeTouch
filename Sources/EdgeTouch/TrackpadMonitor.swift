@@ -31,8 +31,14 @@ public struct TouchSample: Sendable, Equatable {
     }
 
     public var isActiveContact: Bool {
-        // MultitouchSupport MTTouchState: 3 = makeTouch, 4 = touching
+        // MultitouchSupport MTTouchState:
+        // 0 = notTracking, 1 = startInRange, 2 = hoverInRange,
+        // 3 = makeTouch, 4 = touching, 5 = breakTouch, 6 = lingerInRange, 7 = outOfRange
         state == 3 || state == 4
+    }
+
+    public var isEndedOrCancelled: Bool {
+        state == 0 || state >= 5
     }
 }
 
@@ -42,19 +48,27 @@ public enum EdgeGestureEvent: Equatable, Sendable {
     case ended(zone: EdgeZone)
 }
 
-// MARK: - Pure Gesture State Machine
+// MARK: - Deterministic Gesture State Machine
 
 public final class EdgeGestureStateMachine {
-    public static let defaultDeadzone: Float = 0.032
+    /// Authentic MacBook Force Touch trackpad physical width/height ratio (~16:10).
+    public static let trackpadAspectRatio: Float = 1.58
+    /// ~2.5% travel along the edge axis before engaging to reject accidental brushes.
+    public static let defaultDeadzone: Float = 0.025
     public static let defaultPalmMajorAxisLimit: Float = 22.0
     public static let defaultAxisRatioThreshold: Float = 1.15
-    public static let minimumDeltaEpsilon: Float = 0.0005
+    /// Sub-pixel micro-jitter floor applied after tracking begins.
+    public static let minimumDeltaEpsilon: Float = 0.0012
+    /// Calibrated baseline gain so a comfortable ~74% vertical sweep spans 0%–100% at 1.0x.
+    public static let verticalBaselineGain: Float = 1.35
+    /// Aspect-ratio normalized baseline gain for horizontal edges (~70–75% usable span at 1.0x).
+    public static let horizontalBaselineGain: Float = 1.72
 
     private enum Phase {
         case idle
-        case pending(candidates: [EdgeZone], touchID: Int32, startX: Float, startY: Float)
-        case active(zone: EdgeZone, touchID: Int32, lastAxisValue: Float)
-        case ignored
+        case pendingEdge(candidates: [EdgeZone], touchID: Int32, startX: Float, startY: Float)
+        case active(edge: EdgeZone, touchID: Int32, lastAxisValue: Float)
+        case ignored(touchIDs: Set<Int32>)
     }
 
     private var phase: Phase = .idle
@@ -73,16 +87,25 @@ public final class EdgeGestureStateMachine {
     }
 
     public var activeZone: EdgeZone? {
-        if case .active(let zone, _, _) = phase {
-            return zone
+        if case .active(let edge, _, _) = phase {
+            return edge
         }
         return nil
     }
 
+    public var hasActiveOrPendingTouch: Bool {
+        switch phase {
+        case .pendingEdge, .active:
+            return true
+        case .idle, .ignored:
+            return false
+        }
+    }
+
     public func reset() -> [EdgeGestureEvent] {
         defer { phase = .idle }
-        if case .active(let zone, _, _) = phase {
-            return [.ended(zone: zone)]
+        if case .active(let edge, _, _) = phase {
+            return [.ended(zone: edge)]
         }
         return []
     }
@@ -92,38 +115,55 @@ public final class EdgeGestureStateMachine {
             return reset()
         }
 
+        // If the currently tracked touch explicitly reported ended/cancelled, terminate immediately.
+        if case .active(let edge, let trackedID, _) = phase,
+           let trackedSample = samples.first(where: { $0.id == trackedID }),
+           trackedSample.isEndedOrCancelled {
+            phase = .idle
+            return [.ended(zone: edge)]
+        }
+
         let activeContacts = samples.filter(\.isActiveContact)
 
-        // All fingers lifted.
+        // All fingers lifted — always guarantee a clean reset to .idle.
         if activeContacts.isEmpty {
-            if case .active(let zone, _, _) = phase {
+            if case .active(let edge, _, _) = phase {
                 phase = .idle
-                return [.ended(zone: zone)]
+                return [.ended(zone: edge)]
             }
             phase = .idle
             return []
         }
 
-        // Ignore multi-finger gestures (2+ fingers) immediately.
+        // Multi-finger gesture (2+ active contacts) — cancel active edge gesture immediately.
         if activeContacts.count >= 2 {
-            if case .active(let zone, _, _) = phase {
-                phase = .ignored
-                return [.ended(zone: zone)]
+            let ids = Set(activeContacts.map(\.id))
+            if case .active(let edge, _, _) = phase {
+                phase = .ignored(touchIDs: ids)
+                return [.ended(zone: edge)]
             }
-            phase = .ignored
+            phase = .ignored(touchIDs: ids)
             return []
         }
 
         let touch = activeContacts[0]
+
+        // If previously ignored, allow immediate recovery when a brand-new finger ID touches down
+        // (avoids stuck states during rapid edge switching with no 0-finger frame between touches).
+        if case .ignored(let ignoredIDs) = phase {
+            if ignoredIDs.contains(touch.id) {
+                return []
+            }
+            phase = .idle
+        }
 
         switch phase {
         case .ignored:
             return []
 
         case .idle:
-            // Reject accidental palm/resting contacts.
             if touch.majorAxis > palmMajorAxisLimit {
-                phase = .ignored
+                phase = .ignored(touchIDs: [touch.id])
                 return []
             }
 
@@ -135,11 +175,11 @@ public final class EdgeGestureStateMachine {
             )
 
             guard !candidates.isEmpty else {
-                phase = .ignored
+                phase = .ignored(touchIDs: [touch.id])
                 return []
             }
 
-            phase = .pending(
+            phase = .pendingEdge(
                 candidates: candidates,
                 touchID: touch.id,
                 startX: touch.x,
@@ -147,88 +187,94 @@ public final class EdgeGestureStateMachine {
             )
             return []
 
-        case .pending(let candidates, let touchID, let startX, let startY):
+        case .pendingEdge(let candidates, let touchID, let startX, let startY):
             guard touch.id == touchID else {
-                phase = .ignored
-                return []
+                // Touch ID switched while pending — restart cleanly from the new contact.
+                phase = .idle
+                return process(samples: samples, configuration: configuration)
             }
 
             if touch.majorAxis > palmMajorAxisLimit {
-                phase = .ignored
+                phase = .ignored(touchIDs: [touch.id])
                 return []
             }
 
             let dx = touch.x - startX
             let dy = touch.y - startY
-            let distance = hypotf(dx, dy)
 
-            guard distance >= deadzone else {
+            // Compare movement in physical aspect-ratio space so vertical & horizontal axes match.
+            let physicalAbsDX = abs(dx) * Self.trackpadAspectRatio
+            let physicalAbsDY = abs(dy)
+            let physicalDistance = hypotf(physicalAbsDX, physicalAbsDY)
+
+            // Wait for at least ~2.5% travel before evaluating direction/lock.
+            guard max(abs(dx), abs(dy)) >= deadzone || physicalDistance >= deadzone * 1.25 else {
                 return []
             }
 
-            let absDX = abs(dx)
-            let absDY = abs(dy)
-
-            let selectedZone: EdgeZone?
-            if absDY >= absDX * axisRatioThreshold {
-                // Vertical slide -> Right or Left edge.
+            let selectedEdge: EdgeZone?
+            if physicalAbsDY >= physicalAbsDX * axisRatioThreshold {
+                guard abs(dy) >= deadzone else { return [] }
                 if candidates.contains(.right) && !candidates.contains(.left) {
-                    selectedZone = .right
+                    selectedEdge = .right
                 } else if candidates.contains(.left) && !candidates.contains(.right) {
-                    selectedZone = .left
+                    selectedEdge = .left
                 } else if candidates.contains(.right) && candidates.contains(.left) {
-                    selectedZone = startX >= 0.5 ? .right : .left
+                    selectedEdge = startX >= 0.5 ? .right : .left
                 } else {
-                    selectedZone = nil
+                    selectedEdge = nil
                 }
-            } else if absDX >= absDY * axisRatioThreshold {
-                // Horizontal slide -> Top or Bottom edge.
+            } else if physicalAbsDX >= physicalAbsDY * axisRatioThreshold {
+                guard abs(dx) >= deadzone else { return [] }
                 if candidates.contains(.top) && !candidates.contains(.bottom) {
-                    selectedZone = .top
+                    selectedEdge = .top
                 } else if candidates.contains(.bottom) && !candidates.contains(.top) {
-                    selectedZone = .bottom
+                    selectedEdge = .bottom
                 } else if candidates.contains(.top) && candidates.contains(.bottom) {
-                    selectedZone = startY >= 0.5 ? .top : .bottom
+                    selectedEdge = startY >= 0.5 ? .top : .bottom
                 } else {
-                    selectedZone = nil
+                    selectedEdge = nil
                 }
             } else {
-                // Diagonal / ambiguous motion — ignore so normal pointing works naturally.
-                selectedZone = nil
+                // Ambiguous diagonal motion — ignore so normal pointing works naturally.
+                selectedEdge = nil
             }
 
-            guard let zone = selectedZone else {
-                phase = .ignored
+            guard let edge = selectedEdge else {
+                phase = .ignored(touchIDs: [touch.id])
                 return []
             }
 
-            let currentAxis = zone.isVertical ? touch.y : touch.x
-            let startAxis = zone.isVertical ? startY : startX
+            let currentAxis = edge.isVertical ? touch.y : touch.x
+            let startAxis = edge.isVertical ? startY : startX
             let rawDelta = currentAxis - startAxis
-            phase = .active(zone: zone, touchID: touch.id, lastAxisValue: currentAxis)
+            phase = .active(edge: edge, touchID: touch.id, lastAxisValue: currentAxis)
 
-            var events: [EdgeGestureEvent] = [.began(zone: zone)]
+            var events: [EdgeGestureEvent] = [.began(zone: edge)]
             if abs(rawDelta) > Self.minimumDeltaEpsilon {
-                let scaled = scaledDelta(rawDelta, configuration: configuration)
-                events.append(.changed(zone: zone, delta: scaled))
+                let scaled = scaledDelta(rawDelta, for: edge, configuration: configuration)
+                events.append(.changed(zone: edge, delta: scaled))
             }
             return events
 
-        case .active(let zone, let touchID, let lastAxisValue):
+        case .active(let edge, let touchID, let lastAxisValue):
             guard touch.id == touchID else {
-                phase = .ignored
-                return [.ended(zone: zone)]
+                // Active finger was swapped directly — cleanly end previous gesture and re-evaluate.
+                phase = .idle
+                var events: [EdgeGestureEvent] = [.ended(zone: edge)]
+                events.append(contentsOf: process(samples: samples, configuration: configuration))
+                return events
             }
 
-            let currentAxis = zone.isVertical ? touch.y : touch.x
+            let currentAxis = edge.isVertical ? touch.y : touch.x
             let rawDelta = currentAxis - lastAxisValue
-            phase = .active(zone: zone, touchID: touchID, lastAxisValue: currentAxis)
-
             guard abs(rawDelta) > Self.minimumDeltaEpsilon else {
                 return []
             }
-            let scaled = scaledDelta(rawDelta, configuration: configuration)
-            return [.changed(zone: zone, delta: scaled)]
+
+            phase = .active(edge: edge, touchID: touchID, lastAxisValue: currentAxis)
+            let scaled = scaledDelta(rawDelta, for: edge, configuration: configuration)
+            return [.changed(zone: edge, delta: scaled)]
         }
     }
 
@@ -255,13 +301,14 @@ public final class EdgeGestureStateMachine {
         return zones
     }
 
-    private func scaledDelta(_ rawDelta: Float, configuration: GestureConfiguration) -> Float {
+    private func scaledDelta(_ rawDelta: Float, for edge: EdgeZone, configuration: GestureConfiguration) -> Float {
         let direction: Float = configuration.invertDirection ? -1.0 : 1.0
-        return rawDelta * direction * configuration.sensitivity
+        let baseline = edge.isVertical ? Self.verticalBaselineGain : Self.horizontalBaselineGain
+        return rawDelta * baseline * direction * configuration.sensitivity
     }
 }
 
-// MARK: - Live Multitouch + CGEventTap Monitor
+// MARK: - Live Multi-Device Multitouch + Auto-Recovering CGEventTap Monitor
 
 public final class TrackpadMonitor {
     public typealias EventHandler = ([EdgeGestureEvent]) -> Void
@@ -273,11 +320,13 @@ public final class TrackpadMonitor {
     private let stateMachine = EdgeGestureStateMachine()
     private var configuration: GestureConfiguration
     private var devices: [ETMTDeviceRef] = []
+    private var activeDeviceKey: UInt?
     private var isStarted = false
     private var isSuppressingCursor = false
     private var eventTap: CFMachPort?
     private var eventTapSource: CFRunLoopSource?
-    private var wakeObserver: NSObjectProtocol?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var wakeRecoveryWorkItem: DispatchWorkItem?
     private let onEvents: EventHandler
 
     public static var isAccessibilityGranted: Bool {
@@ -295,18 +344,17 @@ public final class TrackpadMonitor {
 
     public func updateConfiguration(_ newConfiguration: GestureConfiguration) {
         let resetEvents: [EdgeGestureEvent]
-        let shouldSuppressNow: Bool
 
         lock.lock()
         let wasEnabled = configuration.isEnabled
         configuration = newConfiguration
         if !newConfiguration.isEnabled && wasEnabled {
             resetEvents = stateMachine.reset()
+            activeDeviceKey = nil
         } else {
             resetEvents = []
         }
-        shouldSuppressNow = (stateMachine.activeZone != nil) && newConfiguration.suppressCursor
-        isSuppressingCursor = shouldSuppressNow
+        isSuppressingCursor = (stateMachine.activeZone != nil) && newConfiguration.suppressCursor
         lock.unlock()
 
         if !resetEvents.isEmpty {
@@ -316,7 +364,7 @@ public final class TrackpadMonitor {
         if newConfiguration.suppressCursor {
             refreshEventTapIfNeeded()
         } else {
-            tearDownEventTap()
+            scheduleTearDownEventTapOnMain()
         }
     }
 
@@ -339,15 +387,7 @@ public final class TrackpadMonitor {
             refreshEventTapIfNeeded()
         }
 
-        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didWakeNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            guard let self else { return }
-            self.restartMultitouchDevices()
-            self.refreshEventTapIfNeeded()
-        }
+        installWorkspaceObservers()
     }
 
     public func stop() {
@@ -355,17 +395,22 @@ public final class TrackpadMonitor {
         let wasStarted = isStarted
         isStarted = false
         let resetEvents = stateMachine.reset()
+        activeDeviceKey = nil
         isSuppressingCursor = false
+        let observers = workspaceObservers
+        workspaceObservers = []
+        let pendingWake = wakeRecoveryWorkItem
+        wakeRecoveryWorkItem = nil
         lock.unlock()
 
-        guard wasStarted else { return }
+        guard wasStarted || !observers.isEmpty else { return }
 
-        if let observer = wakeObserver {
+        pendingWake?.cancel()
+        for observer in observers {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
-            wakeObserver = nil
         }
 
-        tearDownEventTap()
+        scheduleTearDownEventTapOnMain()
         stopMultitouchDevices()
 
         Self.activeLock.lock()
@@ -380,71 +425,156 @@ public final class TrackpadMonitor {
     }
 
     public func refreshEventTapIfNeeded() {
-        lock.lock()
-        let shouldHaveTap = isStarted && configuration.suppressCursor
-        let alreadyInstalled = eventTap != nil
-        lock.unlock()
+        let work = { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let shouldHaveTap = self.isStarted && self.configuration.suppressCursor
+            let existingTap = self.eventTap
+            self.lock.unlock()
 
-        guard shouldHaveTap else {
-            tearDownEventTap()
-            return
-        }
-
-        guard Self.isAccessibilityGranted else {
-            if alreadyInstalled {
-                tearDownEventTap()
+            guard shouldHaveTap else {
+                self.tearDownEventTapOnMain()
+                return
             }
-            return
-        }
 
-        if let tap = eventTap {
-            if !CGEvent.tapIsEnabled(tap: tap) {
-                CGEvent.tapEnable(tap: tap, enable: true)
+            guard Self.isAccessibilityGranted else {
+                if existingTap != nil {
+                    self.tearDownEventTapOnMain()
+                }
+                return
             }
-            return
+
+            if let tap = existingTap {
+                if CFMachPortIsValid(tap) {
+                    if !CGEvent.tapIsEnabled(tap: tap) {
+                        CGEvent.tapEnable(tap: tap, enable: true)
+                    }
+                    return
+                }
+                self.tearDownEventTapOnMain()
+            }
+
+            self.installEventTapOnMain()
         }
 
-        installEventTap()
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
     }
 
-    // MARK: - Multitouch Device Management
+    // MARK: - Sleep / Wake Lifecycle
+
+    private func installWorkspaceObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        let willSleep = nc.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleWillSleep()
+        }
+        let didWake = nc.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.scheduleWakeRecovery()
+        }
+        let screensDidWake = nc.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.scheduleWakeRecovery()
+        }
+
+        lock.lock()
+        workspaceObservers = [willSleep, didWake, screensDidWake]
+        lock.unlock()
+    }
+
+    private func handleWillSleep() {
+        lock.lock()
+        wakeRecoveryWorkItem?.cancel()
+        wakeRecoveryWorkItem = nil
+        let resetEvents = stateMachine.reset()
+        activeDeviceKey = nil
+        isSuppressingCursor = false
+        lock.unlock()
+
+        stopMultitouchDevices()
+        if !resetEvents.isEmpty {
+            onEvents(resetEvents)
+        }
+    }
+
+    private func scheduleWakeRecovery() {
+        lock.lock()
+        wakeRecoveryWorkItem?.cancel()
+        let resetEvents = stateMachine.reset()
+        activeDeviceKey = nil
+        isSuppressingCursor = false
+
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let stillStarted = self.isStarted
+            self.wakeRecoveryWorkItem = nil
+            self.lock.unlock()
+            guard stillStarted else { return }
+
+            self.stopMultitouchDevices()
+            self.startMultitouchDevices()
+            self.tearDownEventTapOnMain()
+            self.refreshEventTapIfNeeded()
+        }
+        wakeRecoveryWorkItem = item
+        lock.unlock()
+
+        if !resetEvents.isEmpty {
+            onEvents(resetEvents)
+        }
+        // Coalesce didWake + screensDidWake bursts into a single clean hardware rebind.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: item)
+    }
+
+    // MARK: - Multi-Device Multitouch Binding
 
     private func startMultitouchDevices() {
         guard ETMultitouchLoad() else {
             return
         }
 
-        var selected: [ETMTDeviceRef] = []
+        var uniqueKeys = Set<UInt>()
+        var boundDevices: [ETMTDeviceRef] = []
+
         if let cfList = ETMTDeviceCreateList()?.takeRetainedValue() {
             let count = CFArrayGetCount(cfList)
-            var allDevices: [ETMTDeviceRef] = []
             for idx in 0..<count {
                 if let raw = CFArrayGetValueAtIndex(cfList, idx) {
                     let ref = UnsafeMutableRawPointer(mutating: raw)
-                    allDevices.append(ref)
-                    if ETMTDeviceIsBuiltIn(ref) {
-                        selected.append(ref)
+                    let key = UInt(bitPattern: ref)
+                    if uniqueKeys.insert(key).inserted {
+                        ETMTDeviceRetain(ref)
+                        boundDevices.append(ref)
                     }
                 }
             }
-            if selected.isEmpty {
-                selected = allDevices
-            }
-            // Retain references from the list before cfList is released at scope exit.
-            for dev in selected {
-                _ = Unmanaged<AnyObject>.fromOpaque(dev).retain()
-            }
-        } else if let fallback = ETMTDeviceCreateDefault() {
-            selected = [fallback]
         }
 
-        for device in selected {
+        if boundDevices.isEmpty, let fallback = ETMTDeviceCreateDefault() {
+            boundDevices.append(fallback)
+        }
+
+        for device in boundDevices {
             ETMTRegisterContactFrameCallback(device, trackpadFrameCallback)
             ETMTDeviceStart(device, 0)
         }
 
         lock.lock()
-        devices = selected
+        devices = boundDevices
         lock.unlock()
     }
 
@@ -452,6 +582,7 @@ public final class TrackpadMonitor {
         lock.lock()
         let currentDevices = devices
         devices = []
+        activeDeviceKey = nil
         lock.unlock()
 
         for device in currentDevices {
@@ -461,22 +592,10 @@ public final class TrackpadMonitor {
         }
     }
 
-    private func restartMultitouchDevices() {
-        stopMultitouchDevices()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            let stillStarted = self.isStarted
-            self.lock.unlock()
-            if stillStarted {
-                self.startMultitouchDevices()
-            }
-        }
-    }
-
-    // MARK: - Touch Callback Processing
+    // MARK: - Minimal Thread-Safe Touch Callback
 
     fileprivate static func handleGlobalFrame(
+        device: ETMTDeviceRef,
         data: UnsafeMutablePointer<ETMTTouch>?,
         nFingers: Int32
     ) {
@@ -485,10 +604,14 @@ public final class TrackpadMonitor {
         activeLock.unlock()
 
         guard let instance else { return }
-        instance.handleFrame(data: data, nFingers: nFingers)
+        instance.handleFrame(deviceKey: UInt(bitPattern: device), data: data, nFingers: nFingers)
     }
 
-    private func handleFrame(data: UnsafeMutablePointer<ETMTTouch>?, nFingers: Int32) {
+    private func handleFrame(
+        deviceKey: UInt,
+        data: UnsafeMutablePointer<ETMTTouch>?,
+        nFingers: Int32
+    ) {
         var samples: [TouchSample] = []
         if let data, nFingers > 0 {
             let count = Int(nFingers)
@@ -508,8 +631,26 @@ public final class TrackpadMonitor {
             }
         }
 
+        let hasAnyActive = samples.contains(where: \.isActiveContact)
+
         lock.lock()
+        // Multi-device arbitration: ignore idle 0-finger frames from non-owning trackpads.
+        if let ownerKey = activeDeviceKey, ownerKey != deviceKey {
+            if !hasAnyActive {
+                lock.unlock()
+                return
+            }
+        } else if activeDeviceKey == nil && !hasAnyActive {
+            lock.unlock()
+            return
+        }
+
         let events = stateMachine.process(samples: samples, configuration: configuration)
+        if stateMachine.hasActiveOrPendingTouch {
+            activeDeviceKey = deviceKey
+        } else if !hasAnyActive || stateMachine.activeZone == nil {
+            activeDeviceKey = nil
+        }
         isSuppressingCursor = (stateMachine.activeZone != nil) && configuration.suppressCursor
         lock.unlock()
 
@@ -518,23 +659,23 @@ public final class TrackpadMonitor {
         }
     }
 
-    // MARK: - CGEventTap Cursor Suppression
+    // MARK: - Safe Auto-Recovering CGEventTap (Main RunLoop Only)
 
-    private func installEventTap() {
+    private func installEventTapOnMain() {
         let mask: CGEventMask =
             (1 << CGEventType.mouseMoved.rawValue) |
             (1 << CGEventType.leftMouseDragged.rawValue) |
             (1 << CGEventType.rightMouseDragged.rawValue) |
             (1 << CGEventType.otherMouseDragged.rawValue)
 
-        let userInfo = Unmanaged.passUnretained(self).toOpaque()
+        // Never pass an unretained `self` pointer to C userInfo — callback resolves via weak activeInstance.
         guard let tap = CGEvent.tapCreate(
             tap: .cghidEventTap,
             place: .headInsertEventTap,
             options: .defaultTap,
             eventsOfInterest: mask,
             callback: cursorSuppressionCallback,
-            userInfo: userInfo
+            userInfo: nil
         ) else {
             return
         }
@@ -549,7 +690,33 @@ public final class TrackpadMonitor {
         lock.unlock()
     }
 
-    private func tearDownEventTap() {
+    private func scheduleTearDownEventTapOnMain() {
+        if Thread.isMainThread {
+            tearDownEventTapOnMain()
+        } else {
+            // Capture current port/source under lock so teardown works cleanly even during deinit.
+            lock.lock()
+            let tap = eventTap
+            let source = eventTapSource
+            eventTap = nil
+            eventTapSource = nil
+            isSuppressingCursor = false
+            lock.unlock()
+
+            guard tap != nil || source != nil else { return }
+            DispatchQueue.main.async {
+                if let tap {
+                    CGEvent.tapEnable(tap: tap, enable: false)
+                    CFMachPortInvalidate(tap)
+                }
+                if let source {
+                    CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+                }
+            }
+        }
+    }
+
+    private func tearDownEventTapOnMain() {
         lock.lock()
         let tap = eventTap
         let source = eventTapSource
@@ -567,7 +734,21 @@ public final class TrackpadMonitor {
         }
     }
 
-    fileprivate func filterPointerEvent(
+    fileprivate static func handleGlobalPointerEvent(
+        type: CGEventType,
+        event: CGEvent
+    ) -> Unmanaged<CGEvent>? {
+        activeLock.lock()
+        let instance = activeInstance
+        activeLock.unlock()
+
+        guard let instance else {
+            return Unmanaged.passUnretained(event)
+        }
+        return instance.filterPointerEvent(type: type, event: event)
+    }
+
+    private func filterPointerEvent(
         type: CGEventType,
         event: CGEvent
     ) -> Unmanaged<CGEvent>? {
@@ -575,7 +756,7 @@ public final class TrackpadMonitor {
             lock.lock()
             let tap = eventTap
             lock.unlock()
-            if let tap {
+            if let tap, CFMachPortIsValid(tap) {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
             return Unmanaged.passUnretained(event)
@@ -598,7 +779,7 @@ private func trackpadFrameCallback(
     _ timestamp: Double,
     _ frame: Int32
 ) {
-    TrackpadMonitor.handleGlobalFrame(data: data, nFingers: nFingers)
+    TrackpadMonitor.handleGlobalFrame(device: device, data: data, nFingers: nFingers)
 }
 
 private func cursorSuppressionCallback(
@@ -607,9 +788,5 @@ private func cursorSuppressionCallback(
     _ event: CGEvent,
     _ refcon: UnsafeMutableRawPointer?
 ) -> Unmanaged<CGEvent>? {
-    guard let refcon else {
-        return Unmanaged.passUnretained(event)
-    }
-    let monitor = Unmanaged<TrackpadMonitor>.fromOpaque(refcon).takeUnretainedValue()
-    return monitor.filterPointerEvent(type: type, event: event)
+    TrackpadMonitor.handleGlobalPointerEvent(type: type, event: event)
 }
