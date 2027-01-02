@@ -49,6 +49,8 @@ fi
 ZIP_NAME="EdgeTouch-${VERSION}-${ARCH_TAG}.zip"
 ZIP_PATH="$RELEASE_DIR/$ZIP_NAME"
 APPCAST_PATH="$RELEASE_DIR/appcast.json"
+APPCAST_XML_PATH="$RELEASE_DIR/appcast.xml"
+ROOT_APPCAST_XML_PATH="$PROJECT_DIR/appcast.xml"
 
 echo "==> Packaging update archive $ZIP_PATH..."
 rm -rf "$RELEASE_DIR"
@@ -66,13 +68,15 @@ if [[ "$SIGN_IDENTITY" != "-" && "$SKIP_NOTARIZE" != "1" ]]; then
 fi
 
 SHA256="$(shasum -a 256 "$ZIP_PATH" | awk '{print $1}')"
+ZIP_LENGTH="$(stat -f%z "$ZIP_PATH")"
 PUB_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+PUB_DATE_RFC2822="$(LC_ALL=C date -u +"%a, %d %b %Y %H:%M:%S +0000")"
 DOWNLOAD_URL="${BASE_URL}/${ZIP_NAME}"
 
-python3 - "$APPCAST_PATH" "$VERSION" "$BUILD_NUMBER" "$PUB_DATE" "$DOWNLOAD_URL" "$SHA256" "$RELEASE_NOTES" <<'PY'
-import json, sys
+python3 - "$APPCAST_PATH" "$APPCAST_XML_PATH" "$ROOT_APPCAST_XML_PATH" "$VERSION" "$BUILD_NUMBER" "$PUB_DATE" "$PUB_DATE_RFC2822" "$DOWNLOAD_URL" "$SHA256" "$ZIP_LENGTH" "$RELEASE_NOTES" <<'PY'
+import html, json, sys
 
-out_path, version, build_str, pub_date, download_url, sha256, notes = sys.argv[1:]
+out_json, out_xml, root_xml, version, build_str, pub_date, pub_date_rfc, download_url, sha256, zip_length, notes = sys.argv[1:]
 manifest = {
     "version": version,
     "build": int(build_str),
@@ -82,15 +86,40 @@ manifest = {
     "sha256": sha256,
     "releaseNotes": notes,
 }
-with open(out_path, "w", encoding="utf-8") as f:
+with open(out_json, "w", encoding="utf-8") as f:
     json.dump(manifest, f, indent=2, ensure_ascii=False)
     f.write("\n")
+
+safe_notes = html.escape(notes or f"EdgeTouch v{version}")
+xml_content = f"""<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <channel>
+    <title>EdgeTouch Updates</title>
+    <link>https://github.com/gozutokalperen/EdgeTouch</link>
+    <description>Most recent releases of EdgeTouch by GOZUTOK INSTRUMENTS &amp; SOLUTIONS CO.</description>
+    <language>en</language>
+    <item>
+      <title>EdgeTouch {html.escape(version)}</title>
+      <pubDate>{html.escape(pub_date_rfc)}</pubDate>
+      <sparkle:shortVersionString>{html.escape(version)}</sparkle:shortVersionString>
+      <sparkle:version>{html.escape(build_str)}</sparkle:version>
+      <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+      <description><![CDATA[{safe_notes}]]></description>
+      <enclosure url="{html.escape(download_url)}" length="{html.escape(zip_length)}" type="application/octet-stream" sparkle:sha256="{html.escape(sha256)}" />
+    </item>
+  </channel>
+</rss>
+"""
+for path in (out_xml, root_xml):
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(xml_content)
 PY
 
 echo ""
 echo "==> Release artifacts ready in $RELEASE_DIR:"
 echo "    - $ZIP_PATH"
 echo "    - $APPCAST_PATH"
+echo "    - $APPCAST_XML_PATH (also updated $ROOT_APPCAST_XML_PATH)"
 echo "    - SHA-256: $SHA256"
 echo ""
 echo "Next steps:"

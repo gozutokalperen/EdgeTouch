@@ -32,6 +32,7 @@ struct SettingsView: View {
         ScrollView {
             VStack(spacing: 16) {
                 headerSection
+                sleepModeSection
                 trackpadPreviewSection
                 edgeTogglesSection
                 behaviorSection
@@ -41,7 +42,7 @@ struct SettingsView: View {
             }
             .padding(20)
         }
-        .frame(width: 468, height: 740)
+        .frame(width: 468, height: 790)
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
             refreshStatuses()
@@ -81,9 +82,9 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("EdgeTouch")
                     .font(.system(size: 19, weight: .semibold))
-                Text(L10n.string(settings.isEnabled ? "settings.header.active" : "settings.header.paused"))
+                Text(headerSubtitle)
                     .font(.system(size: 12))
-                    .foregroundStyle(settings.isEnabled ? Color.secondary : Color.orange)
+                    .foregroundStyle(headerSubtitleColor)
             }
 
             Spacer()
@@ -100,16 +101,87 @@ struct SettingsView: View {
         }
     }
 
+    private var headerSubtitle: String {
+        if settings.isSleepMode {
+            return L10n.string("sleep.hud.sleeping.subtitle")
+        }
+        return L10n.string(settings.isEnabled ? "settings.header.active" : "settings.header.paused")
+    }
+
+    private var headerSubtitleColor: Color {
+        if settings.isSleepMode {
+            return Color(red: 0.45, green: 0.55, blue: 1.00)
+        }
+        return settings.isEnabled ? Color.secondary : Color.orange
+    }
+
+    // MARK: - Sleep Mode Control
+
+    private var sleepModeSection: some View {
+        let sleeping = settings.isSleepMode
+        let accent = sleeping
+            ? Color(red: 0.45, green: 0.55, blue: 1.00)
+            : Color(red: 0.22, green: 0.85, blue: 0.56)
+
+        return HStack(spacing: 12) {
+            ZStack {
+                Circle()
+                    .fill(accent.opacity(sleeping ? 0.22 : 0.14))
+                    .frame(width: 36, height: 36)
+                    .overlay(
+                        Circle()
+                            .strokeBorder(accent.opacity(0.35), lineWidth: 0.75)
+                    )
+                Image(systemName: sleeping ? "moon.zzz.fill" : "bolt.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(accent)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L10n.string("sleep.card.title"))
+                    .font(.system(size: 13, weight: .semibold))
+                Text(L10n.string(sleeping ? "sleep.card.sleeping_subtitle" : "sleep.card.active_subtitle"))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+
+            Spacer(minLength: 8)
+
+            Button {
+                settings.isSleepMode.toggle()
+                onMenuStateChange()
+            } label: {
+                Text(L10n.string(sleeping ? "sleep.card.button_wake" : "sleep.card.button_sleep"))
+                    .font(.system(size: 11.5, weight: .semibold))
+            }
+            .controlSize(.small)
+            .buttonStyle(.borderedProminent)
+            .tint(sleeping ? Color(red: 0.42, green: 0.50, blue: 0.96) : nil)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(sleeping ? accent.opacity(0.10) : Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(sleeping ? accent.opacity(0.42) : Color.primary.opacity(0.08), lineWidth: 0.75)
+        )
+    }
+
     // MARK: - Live MacBook Force Touch Trackpad Preview
 
     private var trackpadPreviewSection: some View {
         let trackpadWidth: CGFloat = 296
         let trackpadHeight: CGFloat = 186 // Authentic ~1.59:1 MacBook Force Touch trackpad aspect ratio
         let thickness = CGFloat(settings.edgeThickness)
-        let activeTop = settings.isEnabled && settings.topEdgeEnabled
-        let activeBottom = settings.isEnabled && settings.bottomEdgeEnabled
-        let activeLeft = settings.isEnabled && settings.leftEdgeEnabled
-        let activeRight = settings.isEnabled && settings.rightEdgeEnabled
+        let effectiveActive = settings.isEnabled && !settings.isSleepMode
+        let activeTop = effectiveActive && settings.topEdgeEnabled
+        let activeBottom = effectiveActive && settings.bottomEdgeEnabled
+        let activeLeft = effectiveActive && settings.leftEdgeEnabled
+        let activeRight = effectiveActive && settings.rightEdgeEnabled
         let bandW = trackpadWidth * thickness
         let bandH = trackpadHeight * thickness
 
@@ -207,13 +279,22 @@ struct SettingsView: View {
 
                     // Center readout
                     VStack(spacing: 4) {
-                        Text(L10n.format("settings.preview.edge_width_format", Int(round(settings.edgeThickness * 100))))
+                        if settings.isSleepMode {
+                            Image(systemName: "moon.zzz.fill")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(Color(red: 0.55, green: 0.65, blue: 1.00))
+                        }
+                        Text(settings.isSleepMode
+                             ? L10n.string("sleep.hud.sleeping.title")
+                             : L10n.format("settings.preview.edge_width_format", Int(round(settings.edgeThickness * 100))))
                             .font(.system(size: 12, weight: .semibold, design: .rounded).monospacedDigit())
                             .foregroundStyle(.white.opacity(0.88))
                             .lineLimit(1)
                             .contentTransition(.identity)
                             .transaction { $0.animation = nil }
-                        Text(L10n.string("settings.preview.trackpad_label"))
+                        Text(settings.isSleepMode
+                             ? L10n.string("sleep.hud.sleeping.subtitle")
+                             : L10n.string("settings.preview.trackpad_label"))
                             .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(.white.opacity(0.42))
                     }
@@ -227,7 +308,7 @@ struct SettingsView: View {
     }
 
     private func zoneOpacity(_ zone: EdgeZone) -> Double {
-        guard settings.isEnabled && settings.isZoneEnabled(zone) else {
+        guard settings.isEnabled && !settings.isSleepMode && settings.isZoneEnabled(zone) else {
             return 0.14
         }
         return 0.92
@@ -467,8 +548,18 @@ struct SettingsView: View {
                 Divider()
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(L10n.string("settings.updates.feed_url"))
-                        .font(.system(size: 12, weight: .medium))
+                    HStack {
+                        Text(L10n.string("settings.updates.feed_url"))
+                            .font(.system(size: 12, weight: .medium))
+                        Spacer()
+                        if settings.updateFeedURL != AppSettings.defaultUpdateFeedURL {
+                            Button(L10n.string("settings.updates.reset_default")) {
+                                settings.resetUpdateFeedURLToDefault()
+                            }
+                            .buttonStyle(.link)
+                            .font(.system(size: 10.5))
+                        }
+                    }
                     TextField(
                         L10n.string("settings.updates.feed_url_placeholder"),
                         text: $settings.updateFeedURL
@@ -649,6 +740,7 @@ struct SettingsView: View {
     }
 
     private func setLaunchAtLogin(_ enabled: Bool) {
+        LaunchAtLoginManager.markUserConfigured()
         do {
             if enabled {
                 try SMAppService.mainApp.register()

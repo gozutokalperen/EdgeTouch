@@ -336,4 +336,110 @@ struct GestureStateMachineTests {
         #expect(fullSnap == 1.0)
         #expect(filter.consumeWriteIfNeeded(now: 1.046, force: true) == 1.0)
     }
+
+    @MainActor
+    @Test func builtInFeedURLAndAppcastXMLParsing() throws {
+        #expect(AppSettings.builtInUpdateFeedURL == "https://raw.githubusercontent.com/gozutokalperen/EdgeTouch/main/appcast.xml")
+
+        // Verify legacy appcast.json URL migrates to built-in appcast.xml automatically.
+        let suiteName = "EdgeTouchFeedTest-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set("https://github.com/gozutokalperen/EdgeTouch/releases/latest/download/appcast.json", forKey: "EdgeTouch.updateFeedURL")
+        let settings = AppSettings(defaults: defaults)
+        #expect(settings.updateFeedURL == AppSettings.builtInUpdateFeedURL)
+
+        // Verify repo-root appcast.xml parses cleanly for v1.0.2 (build 3).
+        let projectRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let xmlData = try Data(contentsOf: projectRoot.appendingPathComponent("appcast.xml"))
+        let manifest = try #require(UpdateManifest.parseAppcastXML(xmlData))
+        #expect(manifest.version == "1.0.2")
+        #expect(manifest.build == 3)
+        #expect(manifest.minMacOSVersion == "13.0")
+        #expect(manifest.downloadURL == "https://github.com/gozutokalperen/EdgeTouch/releases/download/v1.0.2/EdgeTouch-1.0.2-universal.zip")
+        #expect(manifest.releaseNotes?.contains("Sleep Mode") == true)
+    }
+
+    @Test func tripleTapDetectorAndSleepModeSuspension() {
+        var detector = TripleTapDetector()
+
+        // Valid 3 rapid single-finger taps within 0.45s and <15pt movement.
+        let t1 = detector.process(samples: [TouchSample(id: 1, x: 0.50, y: 0.50, state: 4)], timestamp: 1.00)
+        let t2 = detector.process(samples: [], timestamp: 1.05)
+        let t3 = detector.process(samples: [TouchSample(id: 2, x: 0.51, y: 0.50, state: 4)], timestamp: 1.15)
+        let t4 = detector.process(samples: [], timestamp: 1.20)
+        let t5 = detector.process(samples: [TouchSample(id: 3, x: 0.50, y: 0.51, state: 4)], timestamp: 1.30)
+        let t6 = detector.process(samples: [], timestamp: 1.35)
+        #expect(!t1 && !t2 && !t3 && !t4 && !t5)
+        #expect(t6)
+
+        // Cooldown suppresses immediate re-trigger within 0.45s.
+        let c1 = detector.recordClick(location: CGPoint(x: 100, y: 100), timestamp: 1.40)
+        let c2 = detector.recordClick(location: CGPoint(x: 100, y: 100), timestamp: 1.50)
+        let c3 = detector.recordClick(location: CGPoint(x: 100, y: 100), timestamp: 1.60)
+        #expect(!c1 && !c2 && !c3)
+
+        // Large movement (>=15pt) resets click sequence and does not trigger.
+        detector.reset()
+        let m1 = detector.recordClick(location: CGPoint(x: 100, y: 100), timestamp: 3.00)
+        let m2 = detector.recordClick(location: CGPoint(x: 100, y: 100), timestamp: 3.12)
+        let m3 = detector.recordClick(location: CGPoint(x: 130, y: 100), timestamp: 3.24)
+        #expect(!m1 && !m2 && !m3)
+
+        // Slow spacing (>0.45s) does not trigger.
+        detector.reset()
+        let s1 = detector.recordClick(location: CGPoint(x: 100, y: 100), timestamp: 5.00)
+        let s2 = detector.recordClick(location: CGPoint(x: 100, y: 100), timestamp: 5.30)
+        let s3 = detector.recordClick(location: CGPoint(x: 100, y: 100), timestamp: 5.60)
+        #expect(!s1 && !s2 && !s3)
+
+        // 2-finger tap and palm touches never trigger.
+        detector.reset()
+        let p1 = detector.process(samples: [
+            TouchSample(id: 1, x: 0.5, y: 0.5, state: 4),
+            TouchSample(id: 2, x: 0.55, y: 0.5, state: 4)
+        ], timestamp: 7.00)
+        let p2 = detector.process(samples: [], timestamp: 7.05)
+        let p3 = detector.process(samples: [TouchSample(id: 3, x: 0.5, y: 0.5, state: 4, majorAxis: 30.0)], timestamp: 7.15)
+        let p4 = detector.process(samples: [], timestamp: 7.20)
+        #expect(!p1 && !p2 && !p3 && !p4)
+
+        // EdgeGestureStateMachine freezes all edges in Sleep Mode and resumes immediately after.
+        let sm = EdgeGestureStateMachine()
+        let sleepingConfig = GestureConfiguration(isSleepMode: true)
+        #expect(sm.process(samples: [TouchSample(id: 10, x: 0.94, y: 0.40)], configuration: sleepingConfig).isEmpty)
+        #expect(sm.process(samples: [TouchSample(id: 10, x: 0.94, y: 0.55)], configuration: sleepingConfig).isEmpty)
+        #expect(sm.activeZone == nil)
+
+        let awakeConfig = GestureConfiguration(isSleepMode: false)
+        _ = sm.process(samples: [TouchSample(id: 11, x: 0.94, y: 0.40)], configuration: awakeConfig)
+        let resumed = sm.process(samples: [TouchSample(id: 11, x: 0.94, y: 0.50)], configuration: awakeConfig)
+        #expect(resumed.first == .began(zone: .right))
+        #expect(sm.activeZone == .right)
+    }
+
+    @Test func launchAtLoginDefaultOnFirstLaunchOnly() throws {
+        let suiteName = "EdgeTouchLoginTest-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        var registerCount = 0
+        let first = LaunchAtLoginManager.initializeDefaultIfNeeded(defaults: defaults) {
+            registerCount += 1
+        }
+        #expect(first)
+        #expect(registerCount == 1)
+        #expect(defaults.bool(forKey: LaunchAtLoginManager.initializedDefaultsKey))
+
+        // Subsequent launches must respect user choice and NOT re-register.
+        let second = LaunchAtLoginManager.initializeDefaultIfNeeded(defaults: defaults) {
+            registerCount += 1
+        }
+        #expect(!second)
+        #expect(registerCount == 1)
+    }
 }

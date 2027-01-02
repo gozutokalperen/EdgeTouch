@@ -12,6 +12,7 @@ public final class MenuBarController: NSObject {
 
     private var statusTitleItem: NSMenuItem?
     private var toggleEnabledItem: NSMenuItem?
+    private var sleepModeItem: NSMenuItem?
     private var edgeItems: [EdgeZone: NSMenuItem] = [:]
 
     public init(settings: AppSettings, updateManager: UpdateManager, onRefreshEventTap: @escaping () -> Void) {
@@ -37,6 +38,11 @@ public final class MenuBarController: NSObject {
         toggleItem.target = self
         menu.addItem(toggleItem)
         self.toggleEnabledItem = toggleItem
+
+        let sleepItem = NSMenuItem(title: L10n.string("sleep.menu.enable"), action: #selector(toggleSleepMode), keyEquivalent: "s")
+        sleepItem.target = self
+        menu.addItem(sleepItem)
+        self.sleepModeItem = sleepItem
 
         menu.addItem(.separator())
 
@@ -66,19 +72,37 @@ public final class MenuBarController: NSObject {
     }
 
     public func updateMenuState() {
+        let sleeping = settings.isSleepMode
         if let button = statusItem.button {
-            let symbolName = settings.isEnabled ? "hand.draw.fill" : "hand.draw"
+            let symbolName: String
+            let tooltipKey: String
+            if sleeping {
+                symbolName = "moon.zzz.fill"
+                tooltipKey = "menu.status.sleeping"
+            } else if settings.isEnabled {
+                symbolName = "hand.draw.fill"
+                tooltipKey = "menu.status.active"
+            } else {
+                symbolName = "hand.draw"
+                tooltipKey = "menu.status.paused"
+            }
             let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular)
             if let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "EdgeTouch")?.withSymbolConfiguration(config) {
                 image.isTemplate = true
                 button.image = image
             }
-            button.appearsDisabled = !settings.isEnabled
-            button.toolTip = L10n.string(settings.isEnabled ? "menu.status.active" : "menu.status.paused")
+            button.appearsDisabled = sleeping || !settings.isEnabled
+            button.toolTip = L10n.string(tooltipKey)
         }
 
-        statusTitleItem?.title = L10n.string(settings.isEnabled ? "menu.status.active" : "menu.status.paused")
+        if sleeping {
+            statusTitleItem?.title = L10n.string("menu.status.sleeping")
+        } else {
+            statusTitleItem?.title = L10n.string(settings.isEnabled ? "menu.status.active" : "menu.status.paused")
+        }
         toggleEnabledItem?.title = L10n.string(settings.isEnabled ? "menu.action.pause" : "menu.action.enable")
+        sleepModeItem?.title = L10n.string(sleeping ? "sleep.menu.disable" : "sleep.menu.enable")
+        sleepModeItem?.state = sleeping ? .on : .off
 
         for zone in EdgeZone.allCases {
             edgeItems[zone]?.state = settings.isZoneEnabled(zone) ? .on : .off
@@ -87,6 +111,11 @@ public final class MenuBarController: NSObject {
 
     @objc private func toggleEnabled() {
         settings.isEnabled.toggle()
+        updateMenuState()
+    }
+
+    @objc private func toggleSleepMode() {
+        settings.isSleepMode.toggle()
         updateMenuState()
     }
 

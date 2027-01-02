@@ -4,6 +4,7 @@ import AppKit
 final class EdgeTouchAppDelegate: NSObject, NSApplicationDelegate {
     private var settings: AppSettings!
     private var hudController: SliderHUDController!
+    private var sleepHUDController: SleepModeHUDController!
     private var systemController: SystemController!
     private var trackpadMonitor: TrackpadMonitor!
     private var updateManager: UpdateManager!
@@ -21,8 +22,11 @@ final class EdgeTouchAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
 
+        LaunchAtLoginManager.initializeDefaultIfNeeded()
+
         let settings = AppSettings()
         let hudController = SliderHUDController(settings: settings)
+        let sleepHUDController = SleepModeHUDController()
         let systemController = SystemController(
             onHUDUpdate: { state in
                 Task { @MainActor in
@@ -40,6 +44,11 @@ final class EdgeTouchAppDelegate: NSObject, NSApplicationDelegate {
             configuration: settings.snapshot(),
             onEvents: { events in
                 systemController.handle(events)
+            },
+            onTripleTap: { [weak settings] in
+                Task { @MainActor in
+                    settings?.isSleepMode.toggle()
+                }
             }
         )
 
@@ -56,12 +65,20 @@ final class EdgeTouchAppDelegate: NSObject, NSApplicationDelegate {
             trackpadMonitor?.updateConfiguration(snapshot)
             menuBarController?.updateMenuState()
         }
+        settings.onSleepModeChange = { [weak menuBarController, weak sleepHUDController, weak hudController] isSleeping in
+            menuBarController?.updateMenuState()
+            if isSleeping {
+                hudController?.scheduleHide()
+            }
+            sleepHUDController?.show(isSleeping: isSleeping)
+        }
         settings.onUpdateSettingsChange = { [weak updateManager] in
             updateManager?.reconfigureScheduler(triggerInitialCheck: false)
         }
 
         self.settings = settings
         self.hudController = hudController
+        self.sleepHUDController = sleepHUDController
         self.systemController = systemController
         self.trackpadMonitor = trackpadMonitor
         self.updateManager = updateManager

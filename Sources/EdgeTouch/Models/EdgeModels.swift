@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import ServiceManagement
 
 // MARK: - Edge Zone
 
@@ -79,6 +80,7 @@ public enum HUDPosition: String, CaseIterable, Identifiable, Codable, Sendable {
 
 public struct GestureConfiguration: Sendable, Equatable {
     public var isEnabled: Bool
+    public var isSleepMode: Bool
     public var rightEdgeEnabled: Bool
     public var leftEdgeEnabled: Bool
     public var topEdgeEnabled: Bool
@@ -90,6 +92,7 @@ public struct GestureConfiguration: Sendable, Equatable {
 
     public init(
         isEnabled: Bool = true,
+        isSleepMode: Bool = false,
         rightEdgeEnabled: Bool = true,
         leftEdgeEnabled: Bool = true,
         topEdgeEnabled: Bool = true,
@@ -100,6 +103,7 @@ public struct GestureConfiguration: Sendable, Equatable {
         suppressCursor: Bool = true
     ) {
         self.isEnabled = isEnabled
+        self.isSleepMode = isSleepMode
         self.rightEdgeEnabled = rightEdgeEnabled
         self.leftEdgeEnabled = leftEdgeEnabled
         self.topEdgeEnabled = topEdgeEnabled
@@ -150,11 +154,45 @@ public struct HUDDisplayState: Equatable, Sendable {
     }
 }
 
+// MARK: - Launch at Login First-Launch Helper
+
+public enum LaunchAtLoginManager {
+    public static let initializedDefaultsKey = "hasInitializedLaunchAtLoginDefaults"
+
+    @discardableResult
+    public static func initializeDefaultIfNeeded(
+        defaults: UserDefaults = .standard,
+        register: () throws -> Void = { try SMAppService.mainApp.register() }
+    ) -> Bool {
+        if defaults.bool(forKey: initializedDefaultsKey) {
+            return false
+        }
+        defaults.set(true, forKey: initializedDefaultsKey)
+        try? register()
+        return true
+    }
+
+    public static func markUserConfigured(defaults: UserDefaults = .standard) {
+        defaults.set(true, forKey: initializedDefaultsKey)
+    }
+}
+
 // MARK: - App Settings Store
 
 @MainActor
 public final class AppSettings: ObservableObject {
-    public static let defaultUpdateFeedURL = "https://github.com/gozutokalperen/EdgeTouch/releases/latest/download/appcast.json"
+    public static let builtInUpdateFeedURL = "https://raw.githubusercontent.com/gozutokalperen/EdgeTouch/main/appcast.xml"
+    private static let legacyUpdateFeedURL = "https://github.com/gozutokalperen/EdgeTouch/releases/latest/download/appcast.json"
+
+    public static var defaultUpdateFeedURL: String {
+        if let raw = Bundle.main.infoDictionary?["SUFeedURL"] as? String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return builtInUpdateFeedURL
+    }
 
     private enum Keys {
         static let isEnabled = "EdgeTouch.isEnabled"
@@ -174,10 +212,18 @@ public final class AppSettings: ObservableObject {
 
     private let defaults: UserDefaults
     public var onChange: ((GestureConfiguration) -> Void)?
+    public var onSleepModeChange: ((Bool) -> Void)?
     public var onUpdateSettingsChange: (() -> Void)?
 
     @Published public var isEnabled: Bool {
         didSet { persistAndNotify(Keys.isEnabled, isEnabled) }
+    }
+    @Published public var isSleepMode: Bool = false {
+        didSet {
+            guard oldValue != isSleepMode else { return }
+            onChange?(snapshot())
+            onSleepModeChange?(isSleepMode)
+        }
     }
     @Published public var rightEdgeEnabled: Bool {
         didSet { persistAndNotify(Keys.rightEdgeEnabled, rightEdgeEnabled) }
@@ -256,7 +302,20 @@ public final class AppSettings: ObservableObject {
 
         self.autoCheckForUpdates = defaults.object(forKey: Keys.autoCheckForUpdates) as? Bool ?? true
         self.autoInstallUpdates = defaults.object(forKey: Keys.autoInstallUpdates) as? Bool ?? true
-        self.updateFeedURL = defaults.string(forKey: Keys.updateFeedURL) ?? Self.defaultUpdateFeedURL
+
+        let resolvedDefaultFeed = Self.defaultUpdateFeedURL
+        if let storedFeed = defaults.string(forKey: Keys.updateFeedURL)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !storedFeed.isEmpty,
+           storedFeed != Self.legacyUpdateFeedURL {
+            self.updateFeedURL = storedFeed
+        } else {
+            self.updateFeedURL = resolvedDefaultFeed
+            defaults.set(resolvedDefaultFeed, forKey: Keys.updateFeedURL)
+        }
+    }
+
+    public func resetUpdateFeedURLToDefault() {
+        updateFeedURL = Self.defaultUpdateFeedURL
     }
 
     public func isZoneEnabled(_ zone: EdgeZone) -> Bool {
@@ -280,6 +339,7 @@ public final class AppSettings: ObservableObject {
     public func snapshot() -> GestureConfiguration {
         GestureConfiguration(
             isEnabled: isEnabled,
+            isSleepMode: isSleepMode,
             rightEdgeEnabled: rightEdgeEnabled,
             leftEdgeEnabled: leftEdgeEnabled,
             topEdgeEnabled: topEdgeEnabled,

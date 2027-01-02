@@ -34,13 +34,13 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0.1</string>
+	<string>1.0.2</string>
 	<key>CFBundleSupportedPlatforms</key>
 	<array>
 		<string>MacOSX</string>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>2</string>
+	<string>3</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
 	<key>LSUIElement</key>
@@ -51,5 +51,7 @@
 	<true/>
 	<key>NSHumanReadableCopyright</key>
 	<string>© GOZUTOK INSTRUMENTS &amp; SOLUTIONS CO.</string>
+	<key>SUFeedURL</key>
+	<string>https://raw.githubusercontent.com/gozutokalperen/EdgeTouch/main/appcast.xml</string>
 </dict>
 </plist>

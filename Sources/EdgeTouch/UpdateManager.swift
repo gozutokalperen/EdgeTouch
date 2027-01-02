@@ -107,6 +107,212 @@ public struct UpdateManifest: Codable, Equatable, Sendable {
             (97...102).contains(scalar.value)     // a-f
         }
     }
+
+    public static func parseAppcastXML(_ data: Data) -> UpdateManifest? {
+        let parserDelegate = AppcastXMLParserDelegate()
+        let parser = XMLParser(data: data)
+        parser.delegate = parserDelegate
+        parser.shouldProcessNamespaces = false
+        guard parser.parse() else {
+            return nil
+        }
+        return parserDelegate.bestManifest()
+    }
+}
+
+// MARK: - Sparkle Appcast XML Parser
+
+private final class AppcastXMLParserDelegate: NSObject, XMLParserDelegate {
+    private struct ItemDraft {
+        var shortVersionString: String?
+        var version: String?
+        var minimumSystemVersion: String?
+        var pubDate: String?
+        var descriptionHTML: String = ""
+        var enclosureURL: String?
+        var sha256: String?
+    }
+
+    private var insideItem = false
+    private var currentElement = ""
+    private var currentText = ""
+    private var currentItem: ItemDraft?
+    private var items: [ItemDraft] = []
+
+    func parser(
+        _ parser: XMLParser,
+        didStartElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?,
+        attributes attributeDict: [String: String] = [:]
+    ) {
+        let lowerName = elementName.lowercased()
+        currentElement = lowerName
+        currentText = ""
+
+        if lowerName == "item" {
+            insideItem = true
+            currentItem = ItemDraft()
+            return
+        }
+
+        guard insideItem, lowerName == "enclosure", var item = currentItem else { return }
+        let loweredAttrs = Dictionary(uniqueKeysWithValues: attributeDict.map { ($0.key.lowercased(), $0.value) })
+
+        if let url = loweredAttrs["url"], !url.isEmpty {
+            item.enclosureURL = url
+        }
+        if let shortVer = loweredAttrs["sparkle:shortversionstring"] ?? loweredAttrs["shortversionstring"],
+           !shortVer.isEmpty {
+            item.shortVersionString = shortVer
+        }
+        if let ver = loweredAttrs["sparkle:version"] ?? loweredAttrs["version"], !ver.isEmpty {
+            item.version = ver
+        }
+        if let hash = loweredAttrs["sparkle:sha256"] ?? loweredAttrs["sha256"], !hash.isEmpty {
+            item.sha256 = hash
+        }
+        currentItem = item
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        if insideItem {
+            currentText.append(string)
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
+        if insideItem, let text = String(data: CDATABlock, encoding: .utf8) {
+            currentText.append(text)
+        }
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didEndElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?
+    ) {
+        let lowerName = elementName.lowercased()
+        defer {
+            currentText = ""
+            currentElement = ""
+        }
+
+        guard insideItem else { return }
+
+        if lowerName == "item" {
+            if let item = currentItem {
+                items.append(item)
+            }
+            currentItem = nil
+            insideItem = false
+            return
+        }
+
+        let trimmed = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, var item = currentItem else { return }
+
+        switch lowerName {
+        case "sparkle:shortversionstring", "shortversionstring":
+            item.shortVersionString = trimmed
+        case "sparkle:version", "version":
+            item.version = trimmed
+        case "sparkle:minimumsystemversion", "minimumsystemversion":
+            item.minimumSystemVersion = trimmed
+        case "sparkle:sha256", "sha256":
+            item.sha256 = trimmed
+        case "pubdate":
+            item.pubDate = trimmed
+        case "description":
+            item.descriptionHTML = trimmed
+        default:
+            break
+        }
+        currentItem = item
+    }
+
+    func bestManifest() -> UpdateManifest? {
+        let candidates: [UpdateManifest] = items.compactMap { item in
+            guard let urlString = item.enclosureURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let url = URL(string: urlString),
+                  UpdateManifest.isAllowedFeedOrDownloadURL(url) else {
+                return nil
+            }
+            let versionString = (item.shortVersionString ?? item.version ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !versionString.isEmpty else { return nil }
+            let buildNumber = item.version.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            let rawHash = (item.sha256 ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rawHash.isEmpty && !UpdateManifest.isValidSHA256(rawHash) {
+                return nil
+            }
+            let notes = Self.stripHTML(item.descriptionHTML)
+            return UpdateManifest(
+                version: versionString,
+                build: buildNumber,
+                pubDate: item.pubDate,
+                minMacOSVersion: item.minimumSystemVersion,
+                downloadURL: urlString,
+                sha256: rawHash,
+                releaseNotes: notes.isEmpty ? nil : notes
+            )
+        }
+
+        return candidates.max { lhs, rhs in
+            let lVer = SemanticVersion(lhs.version) ?? SemanticVersion(major: 0, minor: 0, patch: 0)
+            let rVer = SemanticVersion(rhs.version) ?? SemanticVersion(major: 0, minor: 0, patch: 0)
+            if lVer != rVer {
+                return lVer < rVer
+            }
+            return (lhs.build ?? 0) < (rhs.build ?? 0)
+        }
+    }
+
+    private static func stripHTML(_ html: String) -> String {
+        guard !html.isEmpty else { return "" }
+        var text = html
+            .replacingOccurrences(of: "<li[^>]*>", with: "• ", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: "</li>", with: "\n", options: .caseInsensitive)
+            .replacingOccurrences(of: "<br\\s*/?>", with: "\n", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: "</p>", with: "\n", options: .caseInsensitive)
+            .replacingOccurrences(of: "</h3>", with: "\n", options: .caseInsensitive)
+            .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+        text = text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        return text
+    }
+}
+
+// MARK: - GitHub Releases Fallback DTO
+
+private struct GitHubReleaseResponse: Decodable {
+    struct Asset: Decodable {
+        let name: String
+        let browserDownloadURL: String
+
+        enum CodingKeys: String, CodingKey {
+            case name
+            case browserDownloadURL = "browser_download_url"
+        }
+    }
+
+    let tagName: String
+    let body: String?
+    let publishedAt: String?
+    let assets: [Asset]
+
+    enum CodingKeys: String, CodingKey {
+        case tagName = "tag_name"
+        case body
+        case publishedAt = "published_at"
+        case assets
+    }
 }
 
 // MARK: - Update State
@@ -213,6 +419,7 @@ private final class UpdateDownloadDelegate: NSObject, URLSessionDownloadDelegate
 @MainActor
 public final class UpdateManager: ObservableObject {
     nonisolated public static let expectedBundleIdentifier = "com.alperengozutok.EdgeTouch"
+    nonisolated private static let githubLatestReleaseAPIURL = URL(string: "https://api.github.com/repos/gozutokalperen/EdgeTouch/releases/latest")!
     public static let checkIntervalSeconds: TimeInterval = 6 * 60 * 60 // 6 hours
 
     @Published public private(set) var state: UpdateState = .idle
@@ -238,9 +445,9 @@ public final class UpdateManager: ObservableObject {
             return
         }
 
-        let trimmed = settings.updateFeedURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              let feedURL = URL(string: trimmed),
+        let raw = settings.updateFeedURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveURLString = raw.isEmpty ? AppSettings.defaultUpdateFeedURL : raw
+        guard let feedURL = URL(string: effectiveURLString),
               UpdateManifest.isAllowedFeedOrDownloadURL(feedURL) else {
             return
         }
@@ -272,15 +479,10 @@ public final class UpdateManager: ObservableObject {
     public func checkForUpdates(userInitiated: Bool) {
         guard !state.isBusy else { return }
 
-        let trimmed = settings.updateFeedURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            if userInitiated {
-                state = .failed(L10n.string("settings.updates.error.missing_url"))
-            }
-            return
-        }
+        let raw = settings.updateFeedURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveURLString = raw.isEmpty ? AppSettings.defaultUpdateFeedURL : raw
 
-        guard let feedURL = URL(string: trimmed), UpdateManifest.isAllowedFeedOrDownloadURL(feedURL) else {
+        guard let feedURL = URL(string: effectiveURLString), UpdateManifest.isAllowedFeedOrDownloadURL(feedURL) else {
             if userInitiated {
                 state = .failed(L10n.string("settings.updates.error.insecure_url"))
             }
@@ -316,7 +518,7 @@ public final class UpdateManager: ObservableObject {
             return
         }
 
-        guard UpdateManifest.isValidSHA256(manifest.sha256) else {
+        guard manifest.sha256.isEmpty || UpdateManifest.isValidSHA256(manifest.sha256) else {
             state = .failed(L10n.string("settings.updates.error.invalid_manifest"))
             return
         }
@@ -348,30 +550,22 @@ public final class UpdateManager: ObservableObject {
     // MARK: - Private Async Pipeline
 
     private func performCheck(feedURL: URL, userInitiated: Bool) async {
+        let isBuiltInFeed = (feedURL.absoluteString == AppSettings.builtInUpdateFeedURL)
+
         do {
-            var request = URLRequest(url: feedURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
-            request.setValue("EdgeTouch-Updater/1.0", forHTTPHeaderField: "User-Agent")
-
-            let (data, response) = try await URLSession.shared.data(for: request)
-            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                throw NSError(
-                    domain: "com.alperengozutok.EdgeTouch.update",
-                    code: http.statusCode,
-                    userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"]
-                )
-            }
-
             let manifest: UpdateManifest
-            do {
-                manifest = try JSONDecoder().decode(UpdateManifest.self, from: data)
-            } catch {
+            if let fetched = try await fetchManifestFromFeed(url: feedURL) {
+                manifest = fetched
+            } else if isBuiltInFeed, let githubManifest = try await fetchManifestFromGitHubAPI() {
+                manifest = githubManifest
+            } else {
                 state = .failed(L10n.string("settings.updates.error.invalid_manifest"))
                 return
             }
 
             guard let dlURL = URL(string: manifest.downloadURL),
                   UpdateManifest.isAllowedFeedOrDownloadURL(dlURL),
-                  UpdateManifest.isValidSHA256(manifest.sha256) else {
+                  (manifest.sha256.isEmpty || UpdateManifest.isValidSHA256(manifest.sha256)) else {
                 state = .failed(L10n.string("settings.updates.error.invalid_manifest"))
                 return
             }
@@ -413,20 +607,90 @@ public final class UpdateManager: ObservableObject {
         }
     }
 
+    private func fetchManifestFromFeed(url: URL) async throws -> UpdateManifest? {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        request.setValue("EdgeTouch-Updater/1.0.2", forHTTPHeaderField: "User-Agent")
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse {
+            if http.statusCode == 404 && url.absoluteString == AppSettings.builtInUpdateFeedURL {
+                return nil
+            }
+            if !(200...299).contains(http.statusCode) {
+                throw NSError(
+                    domain: "com.alperengozutok.EdgeTouch.update",
+                    code: http.statusCode,
+                    userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"]
+                )
+            }
+        }
+
+        if let jsonManifest = try? JSONDecoder().decode(UpdateManifest.self, from: data) {
+            return jsonManifest
+        }
+        return UpdateManifest.parseAppcastXML(data)
+    }
+
+    private func fetchManifestFromGitHubAPI() async throws -> UpdateManifest? {
+        var request = URLRequest(url: Self.githubLatestReleaseAPIURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        request.setValue("EdgeTouch-Updater/1.0.2", forHTTPHeaderField: "User-Agent")
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw NSError(
+                domain: "com.alperengozutok.EdgeTouch.update",
+                code: http.statusCode,
+                userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"]
+            )
+        }
+
+        guard let release = try? JSONDecoder().decode(GitHubReleaseResponse.self, from: data) else {
+            return nil
+        }
+
+        let versionString = release.tagName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "^[vV]", with: "", options: .regularExpression)
+        guard SemanticVersion(versionString) != nil else { return nil }
+
+        let chosenAsset =
+            release.assets.first(where: { $0.name.lowercased().hasSuffix("-universal.zip") }) ??
+            release.assets.first(where: { $0.name.lowercased().hasSuffix(".zip") }) ??
+            release.assets.first(where: { $0.name.lowercased().hasSuffix(".dmg") })
+        guard let asset = chosenAsset,
+              let assetURL = URL(string: asset.browserDownloadURL),
+              UpdateManifest.isAllowedFeedOrDownloadURL(assetURL) else {
+            return nil
+        }
+
+        return UpdateManifest(
+            version: versionString,
+            build: nil,
+            pubDate: release.publishedAt,
+            minMacOSVersion: "13.0",
+            downloadURL: asset.browserDownloadURL,
+            sha256: "",
+            releaseNotes: release.body
+        )
+    }
+
     private func performDownloadAndInstall(
         manifest: UpdateManifest,
         downloadURL: URL,
         targetAppURL: URL
     ) async {
         let fm = FileManager.default
+        let isDMG = downloadURL.pathExtension.lowercased() == "dmg"
         let tempRoot = fm.temporaryDirectory.appendingPathComponent("EdgeTouch-Update-\(UUID().uuidString)", isDirectory: true)
-        let zipURL = tempRoot.appendingPathComponent("EdgeTouch-update.zip")
+        let archiveURL = tempRoot.appendingPathComponent(isDMG ? "EdgeTouch-update.dmg" : "EdgeTouch-update.zip")
         let extractDir = tempRoot.appendingPathComponent("extracted", isDirectory: true)
+        let mountDir = tempRoot.appendingPathComponent("mount", isDirectory: true)
 
         do {
             try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
 
-            let delegate = UpdateDownloadDelegate(destinationURL: zipURL) { [weak self] progress in
+            let delegate = UpdateDownloadDelegate(destinationURL: archiveURL) { [weak self] progress in
                 Task { @MainActor in
                     guard let self else { return }
                     if case .downloading = self.state {
@@ -439,21 +703,39 @@ public final class UpdateManager: ObservableObject {
             state = .verifying(manifest: manifest)
 
             let expectedHash = manifest.sha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let actualHash = try await Task.detached(priority: .userInitiated) {
-                try Self.sha256Hex(of: zipURL)
-            }.value.lowercased()
+            if !expectedHash.isEmpty {
+                let actualHash = try await Task.detached(priority: .userInitiated) {
+                    try Self.sha256Hex(of: archiveURL)
+                }.value.lowercased()
 
-            guard actualHash == expectedHash else {
-                try? fm.removeItem(at: tempRoot)
-                state = .failed(L10n.string("settings.updates.error.checksum_mismatch"))
-                return
+                guard actualHash == expectedHash else {
+                    try? fm.removeItem(at: tempRoot)
+                    state = .failed(L10n.string("settings.updates.error.checksum_mismatch"))
+                    return
+                }
             }
 
             let extractedAppURL = try await Task.detached(priority: .userInitiated) { () -> URL in
-                try Self.runProcess("/usr/bin/ditto", ["-xk", zipURL.path, extractDir.path])
-                let appURL = try Self.locateAppBundle(inside: extractDir)
-                try Self.validateExtractedBundle(at: appURL)
-                return appURL
+                if isDMG {
+                    try fm.createDirectory(at: mountDir, withIntermediateDirectories: true)
+                    try Self.runProcess(
+                        "/usr/bin/hdiutil",
+                        ["attach", "-nobrowse", "-readonly", "-mountpoint", mountDir.path, archiveURL.path]
+                    )
+                    defer {
+                        try? Self.runProcess("/usr/bin/hdiutil", ["detach", mountDir.path, "-force"])
+                    }
+                    let mountedApp = try Self.locateAppBundle(inside: mountDir)
+                    let stagedApp = extractDir.appendingPathComponent(mountedApp.lastPathComponent, isDirectory: true)
+                    try Self.runProcess("/usr/bin/ditto", ["--norsrc", mountedApp.path, stagedApp.path])
+                    try Self.validateExtractedBundle(at: stagedApp)
+                    return stagedApp
+                } else {
+                    try Self.runProcess("/usr/bin/ditto", ["-xk", archiveURL.path, extractDir.path])
+                    let appURL = try Self.locateAppBundle(inside: extractDir)
+                    try Self.validateExtractedBundle(at: appURL)
+                    return appURL
+                }
             }.value
 
             state = .installing(manifest: manifest)

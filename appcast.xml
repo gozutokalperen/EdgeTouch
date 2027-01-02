@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <channel>
+    <title>EdgeTouch Updates</title>
+    <link>https://github.com/gozutokalperen/EdgeTouch</link>
+    <description>Most recent releases of EdgeTouch by GOZUTOK INSTRUMENTS &amp; SOLUTIONS CO.</description>
+    <language>en</language>
+    <item>
+      <title>EdgeTouch 1.0.2</title>
+      <pubDate>Sat, 02 Jan 2027 03:48:01 +0000</pubDate>
+      <sparkle:shortVersionString>1.0.2</sparkle:shortVersionString>
+      <sparkle:version>3</sparkle:version>
+      <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+      <description><![CDATA[Sleep Mode with triple-tap and Liquid Glass HUD, built-in GitHub appcast.xml auto-updates, and Launch at Login enabled by default on first launch.]]></description>
+      <enclosure url="https://github.com/gozutokalperen/EdgeTouch/releases/download/v1.0.2/EdgeTouch-1.0.2-universal.zip" length="2347131" type="application/octet-stream" sparkle:sha256="6519b6c0d3f3fd8442e7465b2d2b2b88ac7bcadd547e6833355fa07f17327bdf" />
+    </item>
+  </channel>
+</rss>

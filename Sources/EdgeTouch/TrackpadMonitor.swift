@@ -111,7 +111,7 @@ public final class EdgeGestureStateMachine {
     }
 
     public func process(samples: [TouchSample], configuration: GestureConfiguration) -> [EdgeGestureEvent] {
-        guard configuration.isEnabled else {
+        guard configuration.isEnabled && !configuration.isSleepMode else {
             return reset()
         }
 
@@ -308,6 +308,172 @@ public final class EdgeGestureStateMachine {
     }
 }
 
+// MARK: - Passive Triple-Tap Detector (Sleep Mode Toggle)
+
+public struct TripleTapDetector {
+    public static let tapWindow: TimeInterval = 0.45
+    public static let maxTapDuration: TimeInterval = 0.22
+    public static let maxMovementPoints: Float = 15.0
+    public static let cooldownDuration: TimeInterval = 0.45
+    private static let trackpadWidthPoints: Float = 160.0
+    private static let trackpadHeightPoints: Float = 100.0
+    private static let palmMajorAxisLimit: Float = 22.0
+
+    private struct ActiveTap {
+        let touchID: Int32
+        let startX: Float
+        let startY: Float
+        let startTime: TimeInterval
+        var invalidated: Bool
+    }
+
+    private struct CompletedTap {
+        let xPt: Float
+        let yPt: Float
+        let timestamp: TimeInterval
+    }
+
+    private var activeTap: ActiveTap?
+    private var recentTouchTaps: [CompletedTap] = []
+    private var recentClicks: [CompletedTap] = []
+    private var lastTriggeredTime: TimeInterval = -.greatestFiniteMagnitude
+
+    public init() {}
+
+    public mutating func reset() {
+        activeTap = nil
+        recentTouchTaps.removeAll()
+        recentClicks.removeAll()
+    }
+
+    public mutating func process(samples: [TouchSample], timestamp: TimeInterval) -> Bool {
+        if let current = activeTap,
+           let endedSample = samples.first(where: { $0.id == current.touchID }),
+           endedSample.isEndedOrCancelled {
+            activeTap = nil
+            guard !current.invalidated else { return false }
+            let dxPt = (endedSample.x - current.startX) * Self.trackpadWidthPoints
+            let dyPt = (endedSample.y - current.startY) * Self.trackpadHeightPoints
+            let duration = timestamp - current.startTime
+            if hypotf(dxPt, dyPt) < Self.maxMovementPoints && duration >= 0.0 && duration <= Self.maxTapDuration {
+                return registerCompleted(
+                    tap: CompletedTap(
+                        xPt: endedSample.x * Self.trackpadWidthPoints,
+                        yPt: endedSample.y * Self.trackpadHeightPoints,
+                        timestamp: timestamp
+                    ),
+                    isClick: false
+                )
+            }
+            return false
+        }
+
+        let activeContacts = samples.filter(\.isActiveContact)
+
+        if activeContacts.count >= 2 {
+            activeTap?.invalidated = true
+            return false
+        }
+
+        if activeContacts.isEmpty {
+            if let current = activeTap {
+                activeTap = nil
+                guard !current.invalidated else { return false }
+                let duration = timestamp - current.startTime
+                if duration >= 0.0 && duration <= Self.maxTapDuration {
+                    return registerCompleted(
+                        tap: CompletedTap(
+                            xPt: current.startX * Self.trackpadWidthPoints,
+                            yPt: current.startY * Self.trackpadHeightPoints,
+                            timestamp: timestamp
+                        ),
+                        isClick: false
+                    )
+                }
+            }
+            return false
+        }
+
+        let touch = activeContacts[0]
+        if touch.majorAxis > Self.palmMajorAxisLimit {
+            activeTap?.invalidated = true
+            return false
+        }
+
+        if var current = activeTap {
+            if current.touchID != touch.id {
+                activeTap = ActiveTap(
+                    touchID: touch.id,
+                    startX: touch.x,
+                    startY: touch.y,
+                    startTime: timestamp,
+                    invalidated: false
+                )
+                return false
+            }
+            let dxPt = (touch.x - current.startX) * Self.trackpadWidthPoints
+            let dyPt = (touch.y - current.startY) * Self.trackpadHeightPoints
+            if hypotf(dxPt, dyPt) >= Self.maxMovementPoints || (timestamp - current.startTime) > Self.maxTapDuration {
+                current.invalidated = true
+                activeTap = current
+            }
+        } else {
+            activeTap = ActiveTap(
+                touchID: touch.id,
+                startX: touch.x,
+                startY: touch.y,
+                startTime: timestamp,
+                invalidated: false
+            )
+        }
+
+        return false
+    }
+
+    public mutating func recordClick(location: CGPoint, timestamp: TimeInterval) -> Bool {
+        registerCompleted(
+            tap: CompletedTap(
+                xPt: Float(location.x),
+                yPt: Float(location.y),
+                timestamp: timestamp
+            ),
+            isClick: true
+        )
+    }
+
+    private mutating func registerCompleted(tap: CompletedTap, isClick: Bool) -> Bool {
+        guard (tap.timestamp - lastTriggeredTime) >= Self.cooldownDuration else {
+            return false
+        }
+
+        var history = isClick ? recentClicks : recentTouchTaps
+        history.removeAll { (tap.timestamp - $0.timestamp) > Self.tapWindow || tap.timestamp < $0.timestamp }
+
+        if let previous = history.last {
+            let dist = hypotf(tap.xPt - previous.xPt, tap.yPt - previous.yPt)
+            if dist >= Self.maxMovementPoints {
+                history.removeAll()
+            }
+        }
+
+        history.append(tap)
+
+        if history.count >= 3, let first = history.first, (tap.timestamp - first.timestamp) <= Self.tapWindow {
+            recentTouchTaps.removeAll()
+            recentClicks.removeAll()
+            lastTriggeredTime = tap.timestamp
+            return true
+        }
+
+        if isClick {
+            recentClicks = history
+        } else {
+            recentTouchTaps = history
+        }
+        return false
+    }
+}
+
 // MARK: - Live Multi-Device Multitouch + Auto-Recovering CGEventTap Monitor
 
 public final class TrackpadMonitor {
@@ -318,24 +484,40 @@ public final class TrackpadMonitor {
 
     private let lock = NSLock()
     private let stateMachine = EdgeGestureStateMachine()
+    private var tripleTapDetector = TripleTapDetector()
     private var configuration: GestureConfiguration
     private var devices: [ETMTDeviceRef] = []
     private var activeDeviceKey: UInt?
     private var isStarted = false
     private var isSuppressingCursor = false
+    private var lastTripleTapUptime: TimeInterval = -.greatestFiniteMagnitude
     private var eventTap: CFMachPort?
     private var eventTapSource: CFRunLoopSource?
+    private var globalClickMonitor: Any?
+    private var localClickMonitor: Any?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var wakeRecoveryWorkItem: DispatchWorkItem?
     private let onEvents: EventHandler
+    private let onTripleTap: (() -> Void)?
 
     public static var isAccessibilityGranted: Bool {
         AXIsProcessTrusted()
     }
 
-    public init(configuration: GestureConfiguration, onEvents: @escaping EventHandler) {
+    public var isSleepMode: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return configuration.isSleepMode
+    }
+
+    public init(
+        configuration: GestureConfiguration,
+        onEvents: @escaping EventHandler,
+        onTripleTap: (() -> Void)? = nil
+    ) {
         self.configuration = configuration
         self.onEvents = onEvents
+        self.onTripleTap = onTripleTap
     }
 
     deinit {
@@ -346,15 +528,16 @@ public final class TrackpadMonitor {
         let resetEvents: [EdgeGestureEvent]
 
         lock.lock()
-        let wasEnabled = configuration.isEnabled
+        let wasActive = configuration.isEnabled && !configuration.isSleepMode
+        let isNowActive = newConfiguration.isEnabled && !newConfiguration.isSleepMode
         configuration = newConfiguration
-        if !newConfiguration.isEnabled && wasEnabled {
+        if !isNowActive && wasActive {
             resetEvents = stateMachine.reset()
             activeDeviceKey = nil
         } else {
             resetEvents = []
         }
-        isSuppressingCursor = (stateMachine.activeZone != nil) && newConfiguration.suppressCursor
+        isSuppressingCursor = isNowActive && (stateMachine.activeZone != nil) && newConfiguration.suppressCursor
         lock.unlock()
 
         if !resetEvents.isEmpty {
@@ -383,6 +566,7 @@ public final class TrackpadMonitor {
         Self.activeLock.unlock()
 
         startMultitouchDevices()
+        installPassiveClickMonitorsOnMain()
         if needsTap {
             refreshEventTapIfNeeded()
         }
@@ -395,6 +579,7 @@ public final class TrackpadMonitor {
         let wasStarted = isStarted
         isStarted = false
         let resetEvents = stateMachine.reset()
+        tripleTapDetector.reset()
         activeDeviceKey = nil
         isSuppressingCursor = false
         let observers = workspaceObservers
@@ -410,6 +595,7 @@ public final class TrackpadMonitor {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
 
+        scheduleTearDownPassiveClickMonitorsOnMain()
         scheduleTearDownEventTapOnMain()
         stopMultitouchDevices()
 
@@ -500,6 +686,7 @@ public final class TrackpadMonitor {
         wakeRecoveryWorkItem?.cancel()
         wakeRecoveryWorkItem = nil
         let resetEvents = stateMachine.reset()
+        tripleTapDetector.reset()
         activeDeviceKey = nil
         isSuppressingCursor = false
         lock.unlock()
@@ -592,25 +779,102 @@ public final class TrackpadMonitor {
         }
     }
 
+    // MARK: - Passive Click Monitors (Non-Swallowing Triple-Tap Fallback)
+
+    private func installPassiveClickMonitorsOnMain() {
+        let work = { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let shouldInstall = self.isStarted && self.globalClickMonitor == nil && self.localClickMonitor == nil
+            self.lock.unlock()
+            guard shouldInstall else { return }
+
+            let globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in
+                self?.handlePassiveClick(location: NSEvent.mouseLocation)
+            }
+            let localMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+                self?.handlePassiveClick(location: NSEvent.mouseLocation)
+                return event
+            }
+
+            self.lock.lock()
+            self.globalClickMonitor = globalMonitor
+            self.localClickMonitor = localMonitor
+            self.lock.unlock()
+        }
+
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
+    }
+
+    private func scheduleTearDownPassiveClickMonitorsOnMain() {
+        lock.lock()
+        let globalMonitor = globalClickMonitor
+        let localMonitor = localClickMonitor
+        globalClickMonitor = nil
+        localClickMonitor = nil
+        lock.unlock()
+
+        guard globalMonitor != nil || localMonitor != nil else { return }
+
+        let removeBlock = {
+            if let globalMonitor {
+                NSEvent.removeMonitor(globalMonitor)
+            }
+            if let localMonitor {
+                NSEvent.removeMonitor(localMonitor)
+            }
+        }
+        if Thread.isMainThread {
+            removeBlock()
+        } else {
+            DispatchQueue.main.async(execute: removeBlock)
+        }
+    }
+
+    private func handlePassiveClick(location: CGPoint) {
+        let now = ProcessInfo.processInfo.systemUptime
+        var triggered = false
+
+        lock.lock()
+        if tripleTapDetector.recordClick(location: location, timestamp: now),
+           (now - lastTripleTapUptime) >= TripleTapDetector.cooldownDuration {
+            lastTripleTapUptime = now
+            triggered = true
+        }
+        lock.unlock()
+
+        if triggered {
+            DispatchQueue.main.async { [weak self] in
+                self?.onTripleTap?()
+            }
+        }
+    }
+
     // MARK: - Minimal Thread-Safe Touch Callback
 
     fileprivate static func handleGlobalFrame(
         device: ETMTDeviceRef,
         data: UnsafeMutablePointer<ETMTTouch>?,
-        nFingers: Int32
+        nFingers: Int32,
+        timestamp: Double
     ) {
         activeLock.lock()
         let instance = activeInstance
         activeLock.unlock()
 
         guard let instance else { return }
-        instance.handleFrame(deviceKey: UInt(bitPattern: device), data: data, nFingers: nFingers)
+        instance.handleFrame(deviceKey: UInt(bitPattern: device), data: data, nFingers: nFingers, timestamp: timestamp)
     }
 
     private func handleFrame(
         deviceKey: UInt,
         data: UnsafeMutablePointer<ETMTTouch>?,
-        nFingers: Int32
+        nFingers: Int32,
+        timestamp: Double
     ) {
         var samples: [TouchSample] = []
         if let data, nFingers > 0 {
@@ -632,16 +896,53 @@ public final class TrackpadMonitor {
         }
 
         let hasAnyActive = samples.contains(where: \.isActiveContact)
+        let now = ProcessInfo.processInfo.systemUptime
+        var tripleTapTriggered = false
 
         lock.lock()
+        // Always observe triple-tap BEFORE activeDeviceKey early returns so wake-from-sleep works everywhere.
+        if tripleTapDetector.process(samples: samples, timestamp: timestamp),
+           (now - lastTripleTapUptime) >= TripleTapDetector.cooldownDuration {
+            lastTripleTapUptime = now
+            tripleTapTriggered = true
+        }
+
+        // In Sleep Mode, suspend all edge-sliding gesture processing completely.
+        if configuration.isSleepMode {
+            let resetEvents = stateMachine.reset()
+            activeDeviceKey = nil
+            isSuppressingCursor = false
+            lock.unlock()
+
+            if !resetEvents.isEmpty {
+                onEvents(resetEvents)
+            }
+            if tripleTapTriggered {
+                DispatchQueue.main.async { [weak self] in
+                    self?.onTripleTap?()
+                }
+            }
+            return
+        }
+
         // Multi-device arbitration: ignore idle 0-finger frames from non-owning trackpads.
         if let ownerKey = activeDeviceKey, ownerKey != deviceKey {
             if !hasAnyActive {
                 lock.unlock()
+                if tripleTapTriggered {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onTripleTap?()
+                    }
+                }
                 return
             }
         } else if activeDeviceKey == nil && !hasAnyActive {
             lock.unlock()
+            if tripleTapTriggered {
+                DispatchQueue.main.async { [weak self] in
+                    self?.onTripleTap?()
+                }
+            }
             return
         }
 
@@ -656,6 +957,11 @@ public final class TrackpadMonitor {
 
         if !events.isEmpty {
             onEvents(events)
+        }
+        if tripleTapTriggered {
+            DispatchQueue.main.async { [weak self] in
+                self?.onTripleTap?()
+            }
         }
     }
 
@@ -779,7 +1085,7 @@ private func trackpadFrameCallback(
     _ timestamp: Double,
     _ frame: Int32
 ) {
-    TrackpadMonitor.handleGlobalFrame(device: device, data: data, nFingers: nFingers)
+    TrackpadMonitor.handleGlobalFrame(device: device, data: data, nFingers: nFingers, timestamp: timestamp)
 }
 
 private func cursorSuppressionCallback(
