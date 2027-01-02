@@ -12,6 +12,18 @@
   <a href="https://github.com/gozutokalperen/EdgeTouch/releases/download/v1.0.2/EdgeTouch-1.0.2-universal.dmg">
     <img src="https://img.shields.io/badge/Download_for_macOS-EdgeTouch_v1.0.2_(DMG)-000000?style=for-the-badge&logo=apple&logoColor=white" alt="Download for macOS" height="44" />
   </a>
+  &nbsp;&nbsp;
+  <a href="https://github.com/gozutokalperen/EdgeTouch-CrossPlatform/releases/latest">
+    <img src="https://img.shields.io/badge/Download_for_Windows-.EXE_%2F_.MSI-0078D4?style=for-the-badge&logo=windows11&logoColor=white" alt="Download for Windows" height="44" />
+  </a>
+  &nbsp;&nbsp;
+  <a href="https://github.com/gozutokalperen/EdgeTouch-CrossPlatform/releases/latest">
+    <img src="https://img.shields.io/badge/Download_for_Linux-.DEB_%2F_.AppImage-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Download for Linux" height="44" />
+  </a>
+</p>
+
+<p align="center">
+  <sub>Windows &amp; Linux builds are maintained separately in <a href="https://github.com/gozutokalperen/EdgeTouch-CrossPlatform">EdgeTouch-CrossPlatform</a>.</sub>
 </p>
 
 <p align="center">
